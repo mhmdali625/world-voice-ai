@@ -43,7 +43,8 @@ async def main() -> None:
         [str(HERE / ".venv" / "Scripts" / "python.exe"), "-m", "uvicorn", "main:app",
          "--host", "127.0.0.1", "--port", str(port)],
         cwd=HERE, stdout=log, stderr=subprocess.STDOUT,
-        env={**os.environ, "PYTHONIOENCODING": "utf-8", "WV_MEMORY_DIR": str(store),
+        env={**os.environ, "WV_TTS_PROVIDERS": os.environ.get("WV_TEST_TTS_PROVIDERS", "azure"),  # keep Fola quota for real use
+             "PYTHONIOENCODING": "utf-8", "WV_MEMORY_DIR": str(store),
              "WV_MEMORY_ANALYZE_EVERY": "6", "WV_DEBUG_ASK": "1"})
     score = {q: 0 for q in QUESTIONS}
     try:

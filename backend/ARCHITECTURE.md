@@ -45,7 +45,7 @@ acceptance checklist: [RUNNING.md](RUNNING.md). Measurements:
 | Vision + answers | Gemini 3.5 Flash Lite first | hears the spoken question itself (accents, mixed languages), answers from several images, structured JSON; ~2-3.5 s normally |
 | Second provider | Groq: Whisper large-v3 + Qwen 3.8 27B | independent free quota (1,000/day), very fast, reads English and Arabic signs |
 | Offline | llama.cpp + Qwen3.5 0.8B, faster-whisper, Piper | runs on this CPU without internet; quality limits in BENCHMARK_REPORT |
-| Voice | Fola (Gemini TTS) preferred, Rami (Azure ar-LB) backup | natural Lebanese; one voice per answer; Piper only as offline last resort (if approved) |
+| Voice | Fola (Gemini TTS) preferred, Rami (Azure ar-LB) backup, Piper (local) last | natural Lebanese; one voice per answer; Piper speaks when Azure is too slow (warnings: after 3 s) or the internet is down |
 | Phone app | React Native / Expo, expo-audio | one code base; TalkBack accessibility; ExoPlayer streaming playback |
 | Dashboard | React + Vite | fast to build, real backend data only |
 
@@ -94,12 +94,42 @@ their images are sent to the model.
 - Warnings (hazards.py): only obstacles in the walking path; spoken only while
   the camera still shows them; expire after 10 s; not repeated within 45 s;
   user's language; "position uncertain" when unknown; never "safe".
+  - Obstacle checks (memory_service): the live view every 4 s (unchecked views
+    only) and each newly stored frame, at most one check per 10 s. A stored frame
+    older than 45 s (e.g. left over from the previous camera session) is never
+    checked and does not take the 10-s slot (`_keep`, stale-frame protection).
+  - Providers (`_probe_call`): the Gemini chain as in section 3; if it has no
+    result after 4 s, Groq checks the same frame too (only within Groq's own
+    limits). An obstacle found is used at once; "no obstacle" only after both
+    providers answered or failed; the losing request is cancelled.
+  - Identity: one warning per (label, position) per 45 s; two different labels
+    for one physical object are merged by box overlap + shared noun.
+- Book-page memory (rule 14, `reading.PAGE_MEMORY_RULES`): a COMPLETE, clearly
+  readable reading of the current view (the model reports `page_read`) is stored
+  as its own frame record with the whole text (`analysis_source = 'reading'`,
+  faces blurred, 30-min deletion, Clear Memory). Later questions get the stored
+  pages as READ PAGES (complete text, whole pages only, keyword matches first for
+  typed questions, newest first for spoken ones, up to 40,000 chars; others are
+  listed so the model asks for them again). A page that is not stored is never
+  invented. A text page's analysis is never reused for another frame (pages look
+  alike to the 64-bit fingerprint: 1-3 bits apart).
 
 ## 5. Voice pipeline
 
 Hands-free (phone): speech detection adapts to room noise, ends the question
 after 1.2 s of silence, ignores coughs, and never records while an answer or
 a warning plays (the microphone opens 0.7 s after the speaker stops).
+Warnings and the microphone (final APK, `mobile/Services/warningMic.ts` +
+`playbackCoordinator.ts`): a confirmed warning closes any open recording first
+and discards it (never sent); a playing answer pauses and resumes after the
+warnings; after the last warning hands-free listens again ("Please repeat your
+question" only after >= 0.7 s of cut-off speech; a button recording shows a
+retry message instead). Ask a Question during a warning is held and starts after
+it; Stop Speaking stops the answer, never a warning; Stop Camera skips queued
+warnings and lets one already speaking finish, and (FINAL-F1) also cancels the
+question in flight (new epoch: a late answer is discarded), discards an open
+recording and stops the answer / a prompt; an unintended stream loss keeps the
+15-s rule (question cancelled only if the video stays down 15 s).
 Server: one speech job per answer, one voice per answer (Fola, or Rami if Fola
 is not ready within 2.5 s / out of quota), streamed as one WAV to one player.
 The phone measures and reports the first audible word.
@@ -108,9 +138,9 @@ The phone measures and reports the first audible word.
 
 | Network | How |
 |---|---|
-| Home / university Wi-Fi | phone -> `http://<laptop IPv4>:8000` (shown at startup, on the dashboard and testable in the app). University networks that isolate devices: use the phone hotspot or Tailscale |
-| Phone 4G hotspot | laptop joins the phone's hotspot; same as Wi-Fi (run `setup_firewall.ps1` once: hotspots are "Public" networks) |
-| Separate connections | Tailscale (free personal plan) on both devices; use the laptop's 100.x address. WebRTC works over it (host candidates) |
+| Home / university Wi-Fi (verified) | phone and laptop are Wi-Fi **clients** of the same router; phone -> `http://<laptop IPv4>:8000` (shown at startup, on the dashboard and testable in the app). Routers / networks that isolate Wi-Fi clients block it (seen 30 Nov: both reach the router, not each other) - use another router or a second device's hotspot |
+| 4G hotspot | **from a second device** (another phone), or the laptop's Windows hotspot with the phone as a client. Run `setup_firewall.ps1` once (hotspots are "Public" networks). **Not supported: the laptop on the hotspot of the same phone that runs the app** - that phone's WebRTC only gathers candidates on its cellular network, so HTTP works (Settings > Test passes) but the video never connects (measured 30 Nov, 22:26-22:39). Not re-tested since the move to WebRTC |
+| Separate connections | Tailscale (free personal plan) on both devices; use the laptop's 100.x address (documented; not tested in the final release) |
 
 - Access code (`WV_ACCESS_TOKEN`): required on every endpoint except `/health`
   when set; the phone sends it (Settings > Access code); the dashboard on the
@@ -127,12 +157,15 @@ The phone measures and reports the first audible word.
 | Question audio | Groq (Whisper) | when Gemini cannot answer |
 | Current frame or a collage of memory frames + text | Groq (Qwen) | when Gemini cannot answer |
 | Stored frames (faces already blurred) | Gemini, or Groq when Gemini cannot | background analysis |
+| Live view / newly stored frame (faces blurred first) | Gemini; Groq as backup after 4 s or when Gemini cannot | obstacle checks (warnings) |
 | Text of the frame analysis | Gemini embeddings | background analysis, search |
 | Answer text | Gemini TTS or Azure Speech | each answer (voice) |
 
 Nothing is sent in offline mode. Stored frames have faces blurred before
-storage; the live frame for the current view is NOT blurred (it is needed to
-answer, e.g. "is someone in front of me?") and is never stored. Free cloud
+storage; the live frame for the current view is NOT blurred when it is sent to
+answer a question (it is needed, e.g. "is someone in front of me?") and is not
+stored - except a page read aloud successfully, which is stored (faces blurred
+first) with its text as a READ PAGE for 30 minutes. Free cloud
 tiers may use data to improve their products: test only with people who agree.
 
 ## 8. Privacy limits

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import {
   AccessibilityInfo,
@@ -14,6 +14,7 @@ import { fetch } from 'expo/fetch';
 
 import { BACKEND_URL, authHeaders, defaultBackendUrl } from '../Services/config';
 import { loadSettings, normalizeServerUrl, saveSettings } from '../Services/settings';
+import { APP_BUILD, fetchBackendBuild } from '../Services/version';
 
 // ========================================
 // ASSISTANT SETTINGS (home screen)
@@ -41,6 +42,14 @@ export default function AssistantSettings() {
     );
   };
 
+  // Which backend code the laptop is RUNNING (APK #8 audit: an old backend served the phone).
+  const [backend, setBackend] = useState('checking...');
+  const refreshBackend = async () => {
+    const b = await fetchBackendBuild();
+    setBackend(b ? `build ${b.build}${b.started ? ` (started ${b.started})` : ''}` : 'not reachable');
+  };
+  useEffect(() => { void refreshBackend(); }, []);
+
   const testServer = async () => {
     const url = normalizeServerUrl(address);
     saveSettings({ serverUrl: url, token: token.trim() });
@@ -61,6 +70,7 @@ export default function AssistantSettings() {
           : `The server answered with an error (${response.status}).`;
       setCheck(message);
       AccessibilityInfo.announceForAccessibility(message);
+      void refreshBackend();
     } catch {
       const message = `Cannot reach ${BACKEND_URL}. Check that the laptop is on the same network.`;
       setCheck(message);
@@ -119,6 +129,9 @@ export default function AssistantSettings() {
       {check.length > 0 && (
         <Text style={styles.check} accessibilityLiveRegion="polite">{check}</Text>
       )}
+      <Text style={styles.check} accessibilityLiveRegion="polite">
+        {`App: ${APP_BUILD}\nLaptop backend: ${backend}`}
+      </Text>
     </View>
   );
 }

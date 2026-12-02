@@ -50,7 +50,9 @@ def scenario_env(name: str, primary: str | None) -> dict:
                     "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost",
                     # Piper only as the measurement voice (the app's voices are unchanged);
                     # no local background analysis: 0.8B misreads Arabic (bench_local_vlm.py).
-                    "WV_TTS_PROVIDERS": "gemini,azure,piper", "WV_LOCAL_BACKGROUND": "0"})
+                    "WV_TTS_PROVIDERS": "gemini,azure,piper", "WV_LOCAL_BACKGROUND": "0",
+                    # the connectivity probe opens raw TCP (no proxy): point it at the dead port too
+                    "WV_NET_PROBE_HOSTS": "127.0.0.1:9"})
     return env
 
 

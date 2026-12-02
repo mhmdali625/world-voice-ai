@@ -40,6 +40,7 @@ import re
 import time
 import wave
 
+from pathlib import Path
 from typing import AsyncIterator, Literal
 
 import httpx
@@ -186,6 +187,8 @@ def get_speaking_style(
 class TTSRequest(BaseModel):
     text: str = Field(min_length=1, max_length=MAX_TEXT_LENGTH)
     language: AnswerLanguage = "und"
+    # Obstacle warning: the next voice takes over sooner when the first is slow.
+    urgent: bool = False
 
 
 # ========================================
@@ -365,6 +368,36 @@ async def close_http_client() -> None:
 _blocked_until: dict[str, float] = {}
 _blocked_reason: dict[str, str] = {}
 
+# Saved to disk: after a restart the server knows Fola's daily quota is used up and
+# does not spend a request (and ~2 s on a slow network) to find out again.
+_BLOCK_FILE = Path(__file__).resolve().parent / "storage" / "tts_quota_state.json"
+
+
+def _save_blocks() -> None:
+    try:
+        _BLOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _BLOCK_FILE.write_text(json.dumps({m: {"until": u, "reason": _blocked_reason.get(m)}
+                                           for m, u in _blocked_until.items() if u > time.time()}),
+                               encoding="utf-8")
+    except OSError as error:
+        print(f"[TTS QUOTA] could not save the quota state: {error}", flush=True)
+
+
+def _load_blocks() -> None:
+    try:
+        data = json.loads(_BLOCK_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    for model, entry in data.items():
+        if entry.get("until", 0) > time.time():
+            _blocked_until[model] = entry["until"]
+            _blocked_reason[model] = entry.get("reason") or "daily quota"
+            print(f"[TTS QUOTA] {model}: {_blocked_reason[model]} still used up for "
+                  f"{(entry['until'] - time.time()) / 3600:.1f} h (saved state); not requested until then", flush=True)
+
+
+_load_blocks()
+
 _RETRY_IN = re.compile(r"retry in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:([\d.]+)s)?", re.I)
 
 
@@ -393,6 +426,7 @@ def _parse_quota_block(body: bytes) -> tuple[float, str]:
 def block_model(model: str, seconds: float, reason: str) -> None:
     _blocked_until[model] = time.time() + seconds
     _blocked_reason[model] = reason
+    _save_blocks()
     print(
         f"[TTS QUOTA] {model} blocked for {seconds / 3600:.1f} h ({reason}); "
         "no further requests will be sent to it until then",

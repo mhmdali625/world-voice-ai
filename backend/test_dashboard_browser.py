@@ -53,7 +53,8 @@ async def main() -> None:
         [str(HERE / ".venv" / "Scripts" / "python.exe"), "-m", "uvicorn", "main:app",
          "--host", "127.0.0.1", "--port", "8000"],
         cwd=HERE, stdout=log, stderr=subprocess.STDOUT,
-        env={**os.environ, "PYTHONIOENCODING": "utf-8", "WV_MEMORY_DIR": str(store),
+        env={**os.environ, "WV_TTS_PROVIDERS": os.environ.get("WV_TEST_TTS_PROVIDERS", "azure"),  # keep Fola quota for real use
+             "PYTHONIOENCODING": "utf-8", "WV_MEMORY_DIR": str(store),
              "WV_MEMORY_ANALYZE_EVERY": "6"})
     preview = subprocess.Popen("npx vite preview --port 5173 --strictPort --host 127.0.0.1", cwd=DASHBOARD,
                                shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

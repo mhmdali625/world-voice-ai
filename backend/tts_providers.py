@@ -415,17 +415,40 @@ async def _piper_stream(text: str, language: str) -> AsyncIterator[bytes]:
     import numpy as np
 
     import local_ai
-    try:
-        pcm, rate = await local_ai.speak_pcm(text, language if language in ("en", "fr", "ar", "ar-LB") else "ar-LB")
-    except Exception as error:  # noqa: BLE001
-        raise TTSError(503, f"Local voice unavailable ({type(error).__name__}).", True) from error
-    samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
-    if rate != 24000 and samples.size:
-        target = np.linspace(0, samples.size - 1, int(samples.size * 24000 / rate))
-        samples = np.interp(target, np.arange(samples.size), samples)
-    out = np.clip(samples, -32768, 32767).astype(np.int16).tobytes()
-    for i in range(0, len(out), 9600):                      # 0.2 s pieces
-        yield out[i:i + 9600]
+    lang = language if language in ("en", "fr", "ar", "ar-LB") else "ar-LB"
+    # APK #7 (19:20, a full page read with Piper): the whole text was synthesised in ONE call,
+    # first sound after ~12 s. Now sentence groups (~250 characters) one after the other: the
+    # first group plays while the next is made (same voice, same answer, contiguous audio).
+    for chunk in piper_chunks(text):
+        try:
+            pcm, rate = await local_ai.speak_pcm(chunk, lang)
+        except Exception as error:  # noqa: BLE001
+            raise TTSError(503, f"Local voice unavailable ({type(error).__name__}).", True) from error
+        samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+        if rate != 24000 and samples.size:
+            target = np.linspace(0, samples.size - 1, int(samples.size * 24000 / rate))
+            samples = np.interp(target, np.arange(samples.size), samples)
+        out = np.clip(samples, -32768, 32767).astype(np.int16).tobytes()
+        for i in range(0, len(out), 9600):                      # 0.2 s pieces
+            yield out[i:i + 9600]
+
+
+def piper_chunks(text: str, target: int = 250) -> list[str]:
+    """Sentence-aligned groups; the first one short (fast first sound). Paragraphs are kept apart."""
+    import re
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?؟。])\s+|\n+", text or "") if s.strip()]
+    chunks: list[str] = []
+    current = ""
+    for s in sentences:
+        limit = 120 if not chunks else target
+        if current and len(current) + len(s) + 1 > limit:
+            chunks.append(current)
+            current = s
+        else:
+            current = f"{current} {s}".strip()
+    if current:
+        chunks.append(current)
+    return chunks or [text]
 
 
 async def _elevenlabs_stream(text: str, language: str) -> AsyncIterator[bytes]:

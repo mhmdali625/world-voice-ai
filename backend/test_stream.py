@@ -9,6 +9,15 @@ receives video, latest frame, publisher reconnect, viewer before stream.
 Usage: .venv\\Scripts\\python test_stream.py
 """
 
+# Offline unless --live (30 Nov 2026: these suites spent Gemini/Groq quota through inherited
+# keys and wrote test events into the real diagnostics files). Must run before backend imports.
+import os as _os, sys as _sys, tempfile as _tempfile
+_os.environ["WV_DIAG_DIR"] = _tempfile.mkdtemp(prefix="wv_test_diag_")
+_os.environ["WV_QUOTA_STATE"] = _os.path.join(_tempfile.mkdtemp(prefix="wv_test_quota_"), "quota_state.json")
+if "--live" not in _sys.argv:
+    _os.environ["GEMINI_API_KEY"] = ""
+    _os.environ["GROQ_API_KEY"] = ""
+
 import asyncio
 import fractions
 import os
@@ -78,7 +87,8 @@ async def main():
         [str(HERE / ".venv" / "Scripts" / "python.exe"), "-m", "uvicorn", "main:app",
          "--host", "127.0.0.1", "--port", str(port)],
         cwd=HERE, stdout=log, stderr=subprocess.STDOUT,
-        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        env={**os.environ, "WV_TTS_PROVIDERS": os.environ.get("WV_TEST_TTS_PROVIDERS", "azure"),  # keep Fola quota for real use
+             "PYTHONIOENCODING": "utf-8"},
     )
     try:
         async with httpx.AsyncClient(timeout=30) as c:

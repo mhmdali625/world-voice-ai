@@ -11,13 +11,23 @@ import {
 
 import {
   AccessibilityInfo,
+  AppState,
+  Dimensions,
   Pressable,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
 
+// The camera preview never shrinks below this (portrait-locked UI: the window height is fixed).
+const MIN_PREVIEW_HEIGHT = Math.round(Dimensions.get('window').height * 0.22);
+
+import { Accelerometer } from 'expo-sensors';
+
 import { BACKEND_URL, authHeaders } from '../Services/config';
+import { OrientationTracker } from '../Services/orientation';
+import { AppLifecycle, RecoveryLock, decideStall, withTimeout, supervisorDelayMs } from '../Services/streamLifecycle';
+import { diag } from '../Services/diagnostics';
 import { getDeviceId } from '../Services/device';
 import { announce, playEarcon } from '../Services/feedback';
 
@@ -44,6 +54,8 @@ const PEER_CONFIG = { iceServers: [] };
 const ICE_GATHER_TIMEOUT_MS = 2000;
 const PUBLISH_TIMEOUT_MS = 15000;
 
+const CAMERA_START_TIMEOUT_MS = 10000;
+
 export default function WebRTCCameraTest({
   onClose,
   autoStart = false,
@@ -57,6 +69,15 @@ export default function WebRTCCameraTest({
 
   // True when the user wants streaming to stay connected.
   const shouldConnectRef = useRef(false);
+
+  // APK #6: what the USER wants (auto-start / Start Streaming = true, the user's
+  // Stop / Back = false). shouldConnectRef is cleared by every internal restart;
+  // using it as "the user wants streaming" lost the camera when the app was left
+  // during a restart. The supervisor brings the camera back while this is true.
+  const wantStreamRef = useRef(false);
+  const startingRef = useRef(false);
+  const supervisorFailuresRef = useRef(0);
+  const lastSupervisorRestartRef = useRef(0);
 
   // Increases with every new publish attempt; stale attempts
   // compare against it and stop.
@@ -138,6 +159,7 @@ export default function WebRTCCameraTest({
 
   function scheduleReconnect() {
     if (
+      recoveryRef.current.running ||          // a full restart is already rebuilding the stream
       !mountedRef.current ||
       !shouldConnectRef.current ||
       !streamRef.current ||
@@ -260,23 +282,29 @@ export default function WebRTCCameraTest({
   // ==========================================
 
   async function startCamera(): Promise<boolean> {
-    if (starting || streamRef.current) {
+    // A ref, not the `starting` state: callbacks created at the first render
+    // (AppState, supervisor) would always see starting === false.
+    if (startingRef.current || streamRef.current) {
       return Boolean(streamRef.current);
     }
 
     const requestId = ++cameraRequestRef.current;
 
+    startingRef.current = true;
     setStarting(true);
     updateStatus('Starting Android camera...');
+    diag('camera', 'start_camera', { app_state: AppState.currentState });
 
     try {
-      const stream = await mediaDevices.getUserMedia({
+      // A camera request that never answers (app left while it ran) used to
+      // hold the recovery lock forever: no automatic restart any more.
+      const stream = await withTimeout(mediaDevices.getUserMedia({
         audio: false,
         video: {
           facingMode: 'environment',
           frameRate: 15,
         },
-      });
+      }), CAMERA_START_TIMEOUT_MS, 'The camera');
 
       if (
         !mountedRef.current ||
@@ -296,8 +324,11 @@ export default function WebRTCCameraTest({
       updateStatus(
         'Camera ready - start streaming'
       );
+      diag('camera', 'camera_ready', {});
       return true;
     } catch (error) {
+      cameraRequestRef.current += 1;            // a late answer is released, never used
+      diag('camera', 'camera_error', { error: error instanceof Error ? error.message.slice(0, 100) : 'unknown' });
       updateStatus(
         error instanceof Error
           ? `Camera error: ${error.message}`
@@ -306,10 +337,8 @@ export default function WebRTCCameraTest({
       AccessibilityInfo.announceForAccessibility('The camera could not start.');
       return false;
     } finally {
-      if (
-        mountedRef.current &&
-        requestId === cameraRequestRef.current
-      ) {
+      startingRef.current = false;
+      if (mountedRef.current) {
         setStarting(false);
       }
     }
@@ -342,6 +371,7 @@ export default function WebRTCCameraTest({
           '[WebRTC] Connection state:',
           state
         );
+        diag('camera', 'peer_state', { state });
 
         if (mountedRef.current) {
           setLive(state === 'connected');
@@ -497,6 +527,11 @@ export default function WebRTCCameraTest({
       }
 
       console.error('[WebRTC] Publish error:', error);
+      // APK #6: "Fetch request has been canceled" = our own publish timeout fired; a
+      // ConnectException / NoRouteToHost = the laptop was really unreachable on the network.
+      diag('camera', 'publish_error', controller.signal.aborted
+        ? { error: 'timeout: the laptop did not answer the video offer in time' }
+        : { error: error instanceof Error ? error.message.slice(0, 100) : 'unknown' });
 
       updateStatus(
         'Could not reach the assistant server - retrying...'
@@ -513,6 +548,7 @@ export default function WebRTCCameraTest({
   // ==========================================
 
   function connectToDashboard() {
+    wantStreamRef.current = true;
     if (!streamRef.current) {
       updateStatus('Start the camera first');
       return;
@@ -549,6 +585,203 @@ export default function WebRTCCameraTest({
   }, []);
 
   // ==========================================
+  // 12b. LEAVING / REOPENING THE APP, FROZEN CAMERA
+  // ==========================================
+  //
+  // Phone bug: after leaving and reopening the app the preview was black
+  // or frozen. Android takes the camera away from a background app; the
+  // old stream and peer kept "running" without pictures. Now the camera
+  // and connection are released when the app goes to the background and
+  // started again (same as the auto-start) when it comes back.
+
+  // APK #3 loop fix: Android also reports "background" for SHORT pauses (its
+  // permission activity, system overlays) - the old handler released the camera
+  // at every hands-free re-arm. AppLifecycle (Services/streamLifecycle.ts) releases
+  // only after a real background, and one RecoveryLock keeps AppState, the stall
+  // watchdog and reconnection from closing each other's new stream.
+  const recoveryRef = useRef(new RecoveryLock());
+
+  async function restartStreaming(message: string) {
+    diag('camera', 'restart_requested', { reason: message, busy: recoveryRef.current.running });
+    await recoveryRef.current.runOrQueue(async () => {
+      if (!wantStreamRef.current) return;       // the user stopped meanwhile
+      stopEverything();
+      announcedLiveRef.current = false;          // say "connected" again
+      updateStatus(message);
+      if (await startCamera()) {
+        connectToDashboard();
+        diag('camera', 'restarted', { reason: message });
+      } else {
+        diag('camera', 'restart_failed', { reason: message });
+      }
+    }, () => wantStreamRef.current && !cameraLive());
+  }
+
+  /** The user's own Stop / Back: no automatic restart afterwards. */
+  function userStop(why: string) {
+    wantStreamRef.current = false;
+    diag('camera', 'user_stop', { why });
+    stopEverything();
+  }
+
+  function cameraLive(): boolean {
+    const track = streamRef.current?.getVideoTracks()[0];
+    return Boolean(track) && track!.readyState === 'live';
+  }
+
+  useEffect(() => {
+    const lifecycle = new AppLifecycle({
+      release: () => {
+        diag('camera', 'released_background', {});
+        stopEverything();
+        updateStatus('Paused while the app is in the background');
+      },
+      restart: reason => { void restartStreaming(reason); },
+      streamingWanted: () => wantStreamRef.current,
+      cameraLive,
+    });
+    const subscription = AppState.addEventListener('change', next => {
+      diag('app', 'app_state', { state: next, camera_live: cameraLive(), peer: Boolean(peerRef.current) });
+      lifecycle.onAppState(next);
+    });
+    return () => subscription.remove();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /** Frames produced by THIS phone's encoder (null if the phone does not report it). */
+  async function localFramesEncoded(): Promise<number | null> {
+    const pc = peerRef.current;
+    if (!pc) return null;
+    try {
+      const report = await pc.getStats();
+      let frames: number | null = null;
+      report.forEach((r: { type?: string; kind?: string; mediaType?: string; framesEncoded?: number; framesSent?: number }) => {
+        if (r.type === 'outbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) {
+          frames = r.framesEncoded ?? r.framesSent ?? frames;
+        }
+      });
+      return frames;
+    } catch {
+      return null;
+    }
+  }
+
+  // The server says whether pictures ARRIVE; the phone's own encoder says whether
+  // the CAMERA produces them. Camera restarted only if it really stopped;
+  // otherwise only the connection is redone (decideStall).
+  useEffect(() => {
+    if (!live) {
+      return;
+    }
+    let frozenChecks = 0;
+    let lastFrames: number | null = null;
+    const timer = setInterval(() => {
+      void (async () => {
+        if (recoveryRef.current.running || AppState.currentState !== 'active') return;
+        const frames = await localFramesEncoded();
+        const advancing = frames === null || lastFrames === null ? null : frames > lastFrames;
+        lastFrames = frames;
+        try {
+          const response = await fetch(
+            `${BACKEND_URL}/stream/status?device=${encodeURIComponent(getDeviceId())}`,
+            { headers: authHeaders() }
+          );
+          if (!response.ok) return;
+          const s = (await response.json()) as {
+            stalled?: boolean; last_frame_age_s?: number | null; server_loop_lag_max_s?: number | null;
+          };
+          const frozen = Boolean(s.stalled) || (s.last_frame_age_s ?? 0) > 6;
+          frozenChecks = frozen ? frozenChecks + 1 : 0;
+          const lag = s.server_loop_lag_max_s ?? 0;
+          const decision = decideStall(frozenChecks, advancing, cameraLive(), lag);
+          if (frozen) {
+            diag('camera', 'stall_check', { frozen_checks: frozenChecks, advancing, camera_live: cameraLive(),
+              frame_age_s: s.last_frame_age_s ?? null, server_lag_s: lag, decision });
+          }
+          if (decision !== 'none' && shouldConnectRef.current) {
+            frozenChecks = 0;
+            if (decision === 'restart_camera') {
+              void restartStreaming('The camera stopped sending pictures - restarting it...');
+            } else {
+              updateStatus('Video not reaching the laptop - reconnecting (camera kept)...');
+              recoverConnection();
+            }
+          }
+        } catch {
+          // Network blip: the peer watchdog handles real disconnections.
+        }
+      })();
+    }, 4000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [live]);
+
+  // Supervisor (APK #6): while the user wants the assistant and the app is on
+  // screen, the camera must come back by itself. Every 3 s: no camera / dead
+  // track and no recovery running -> restart (backoff 3, 6, 12, max 20 s, so
+  // never a restart loop); camera fine but not connected -> connect again.
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (!mountedRef.current || !wantStreamRef.current || AppState.currentState !== 'active') return;
+      if (recoveryRef.current.running || startingRef.current) return;
+      const now = Date.now();
+      if (!streamRef.current || !cameraLive()) {
+        if (now - lastSupervisorRestartRef.current < supervisorDelayMs(supervisorFailuresRef.current)) return;
+        lastSupervisorRestartRef.current = now;
+        supervisorFailuresRef.current += 1;
+        diag('camera', 'supervisor_restart', { has_stream: Boolean(streamRef.current), failures: supervisorFailuresRef.current });
+        void restartStreaming('Camera lost - restarting it...');
+        return;
+      }
+      supervisorFailuresRef.current = 0;
+      if (!shouldConnectRef.current && retryTimerRef.current === null) {
+        diag('camera', 'supervisor_connect', {});
+        connectToDashboard();
+      }
+    }, 3000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Physical orientation (the UI is locked to portrait): the server turns
+  // every frame upright, so the AI, OCR, memory, warnings and dashboard get
+  // a correctly oriented picture. Sensor only while streaming, 5 samples/s,
+  // one tiny request only when the orientation changes.
+  useEffect(() => {
+    if (!live) {
+      return;
+    }
+    let active = true;
+    const tracker = new OrientationTracker();
+    const send = (rotation: number) => {
+      void fetch(`${BACKEND_URL}/stream/orientation`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({ device_id: getDeviceId(), rotation }),
+      }).catch(() => undefined);
+    };
+    send(0);                                   // new session: start upright
+    let subscription: { remove: () => void } | null = null;
+    void (async () => {
+      try {
+        if (!(await Accelerometer.isAvailableAsync()) || !active) return;
+        Accelerometer.setUpdateInterval(200);
+        subscription = Accelerometer.addListener(({ x, y, z }) => {
+          const changed = tracker.push(x, y, z, Date.now());
+          if (changed !== null) send(changed);
+        });
+        if (!active) subscription.remove();
+      } catch (error) {
+        console.warn('[WebRTC] Orientation sensor unavailable:', error);
+      }
+    })();
+    return () => {
+      active = false;
+      subscription?.remove();
+    };
+  }, [live]);
+
+  // ==========================================
   // 13. USER INTERFACE
   // ==========================================
 
@@ -577,9 +810,13 @@ export default function WebRTCCameraTest({
         </View>
       )}
 
-      <LiveAskPanel streaming={live} autoHandsFree={autoHandsFree} />
+      <LiveAskPanel streaming={live} autoHandsFree={autoHandsFree}
+        cameraStoppedByUser={!live && !wantStreamRef.current} />
 
-      {!live && (<>
+      {/* Manual start buttons only when the user stopped the camera. During an AUTOMATIC
+          reconnect they added ~130 px under the answer and overlapped "Repeat Answer" (APK #8,
+          21:27) while doing nothing useful (the recovery restarts the camera itself). */}
+      {!live && !wantStreamRef.current && (<>
       <Pressable
         style={[
           styles.button,
@@ -616,7 +853,7 @@ export default function WebRTCCameraTest({
       <Pressable
         style={styles.stopButton}
         onPress={() => {
-          stopEverything();
+          userStop('stop button');
           AccessibilityInfo.announceForAccessibility('Camera and microphone stopped.');
         }}
         accessibilityRole="button"
@@ -631,7 +868,7 @@ export default function WebRTCCameraTest({
       <Pressable
         style={styles.secondaryButton}
         onPress={() => {
-          stopEverything();
+          userStop('back to home');
           onClose();
         }}
         accessibilityRole="button"
@@ -669,14 +906,19 @@ const styles = StyleSheet.create({
     marginBottom: 12,
   },
 
+  // APK #7: a long answer squeezed the preview to zero height (flex 1 with no minimum) and
+  // pushed the answer and the buttons off the screen. The preview keeps at least 22 % of the
+  // screen; the answer scrolls inside its own area (LiveAskPanel).
   preview: {
     flex: 1,
+    minHeight: MIN_PREVIEW_HEIGHT,
     width: '100%',
     backgroundColor: '#000000',
   },
 
   placeholder: {
     flex: 1,
+    minHeight: MIN_PREVIEW_HEIGHT,
     backgroundColor: '#1E293B',
     justifyContent: 'center',
     alignItems: 'center',

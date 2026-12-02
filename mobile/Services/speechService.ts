@@ -20,6 +20,8 @@ export type TranscriptionResult = {
   /** Whisper's detected language name, e.g. "arabic". */
   detectedLanguage: string | null;
   roundTripSeconds: number;
+  /** "groq" (cloud) or "local" (the laptop's own faster-whisper, offline). */
+  source: string;
 };
 
 export async function transcribeAudioDetailed(
@@ -50,16 +52,30 @@ export async function transcribeAudioDetailed(
 
   const startedAt = Date.now();
 
+  // APK #7 phone test: Photo Mode stayed on "Whisper is transcribing" offline. The laptop now
+  // answers within ~27 s (cloud 12 s, then its own faster-whisper); this deadline guarantees
+  // the screen ALWAYS leaves the transcribing state, even if an aborted upload never settles.
+  let deadlineId: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    deadlineId = setTimeout(() => {
+      controller.abort();
+      reject(new BackendError(504, 'Speech recognition took too long. Please ask again.'));
+    }, TRANSCRIBE_TIMEOUT_MS + 2000);
+  });
+
   try {
-    const response = await fetch(
-      `${BACKEND_URL}/transcribe`,
-      {
-        method: 'POST',
-        body: formData,
-        headers: authHeaders(),
-        signal: controller.signal,
-      }
-    );
+    const response = await Promise.race([
+      fetch(
+        `${BACKEND_URL}/transcribe`,
+        {
+          method: 'POST',
+          body: formData,
+          headers: authHeaders(),
+          signal: controller.signal,
+        }
+      ),
+      deadline,
+    ]);
 
     if (!response.ok) {
       throw new BackendError(
@@ -68,7 +84,8 @@ export async function transcribeAudioDetailed(
       );
     }
 
-    const result = (await response.json()) as {
+    const result = (await Promise.race([response.json(), deadline])) as {
+      source?: unknown;
       transcript?: unknown;
       detected_language?: unknown;
     };
@@ -98,10 +115,12 @@ export async function transcribeAudioDetailed(
           ? result.detected_language
           : null,
       roundTripSeconds,
+      source: typeof result.source === 'string' ? result.source : 'cloud',
     };
 
   } finally {
     clearTimeout(timeoutId);
+    clearTimeout(deadlineId);
   }
 }
 

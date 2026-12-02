@@ -1,82 +1,99 @@
-# World Voice AI: presentation and live demo guide (2026-12-02)
+# World Voice AI: presentation and live demo guide (final release, 1 Dec 2026)
+
+Final release: backend build `4331353d49`, app build label `FINAL-F1-2026-12-01`
+(see [FINAL_DELIVERY_REPORT.md](FINAL_DELIVERY_REPORT.md) for checksums and test results).
 
 ## The day before
 
-1. Charge the phone and the laptop; bring the USB cable (fallback network: `adb reverse`).
-2. Do **not** run long tests on the day: Gemini's free quota (500 requests/day per model)
-   resets at **10:00 Lebanon time** (midnight Pacific). A full test run can use it up.
-3. In `backend/.env`: `WV_PRESENTATION_MODE=1` (conserves quota, no feature removed) and an
-   access code `WV_ACCESS_TOKEN=...` (university Wi-Fi is shared). Type the same code in the
-   phone's Settings.
-4. Run once, as Administrator: `backend\setup_firewall.ps1` (hotspots are "Public" networks).
-5. Record the backup video (below).
-6. Print or open `backend/RUNNING.md` (checklist) as a cheat sheet.
+1. Charge the phone and the laptop; bring the USB cable (for `adb` / logs, not for the video stream).
+2. **Do not run long tests on the day.** Gemini's free quota (500 requests per model per day) resets at
+   **10:00 Lebanon time** (midnight US Pacific). Each minute of camera use costs about 5-8 background
+   requests (obstacle checks + memory analysis), each question 1-2.
+3. `backend/.env` (never commit it): an access code `WV_ACCESS_TOKEN=...` on any shared network, and the
+   same code in the phone's **Settings > Access code**. Optional: `WV_PRESENTATION_MODE=1` (keeps a larger
+   reserve for questions; background analysis pauses earlier; warnings are not affected).
+4. Run once, as Administrator: `backend\setup_firewall.ps1` (hotspots and university networks are "Public").
+5. **Test the exact demo network** with the phone (Settings > Test, then Start Camera: the video must connect).
+6. Record the backup video (below).
 
-## Network for the demo (most reliable first)
+## Network for the demo (supported setups only)
 
-1. **Phone 4G hotspot**: laptop joins the phone's hotspot. Independent of the university Wi-Fi.
-2. University Wi-Fi only if phone and laptop can reach each other (Settings > Test on the phone).
-3. USB: `adb reverse tcp:8000 tcp:8000`, server address `localhost:8000`.
+| Option | Status |
+|---|---|
+| **1. A Wi-Fi router where the phone and the laptop are both clients** (home router, a travel router) | Verified (two different routers, 30 Nov - 1 Dec) |
+| 2. University Wi-Fi | Only if phone and laptop can reach each other: Settings > Test **and** Start Camera must work. Many campus networks isolate devices |
+| 3. 4G hotspot of a **second** phone (both the laptop and the app phone join it), or the laptop's Windows hotspot with the phone as a client | Supported in principle; **not re-tested** with the final build - try it the day before |
+| ✗ The laptop on the hotspot of the **same phone that runs the app** | **Does not work** for the live camera (HTTP works, the video never connects) |
+| ✗ USB `adb reverse` | HTTP only (Settings > Test, Photo Mode); no live video |
 
 ## Start (10 minutes before)
 
 ```powershell
-# 1. backend (prints the phone address + the answer order)
-cd "C:\Multimedia Labs\Project\backend"
-.venv\Scripts\python -m uvicorn main:app --host 0.0.0.0 --port 8000
-
-# 2. dashboard -> http://localhost:5173 (projector)
-cd "C:\Multimedia Labs\Project\dashboard"
-npm run dev
-
-# 3. optional offline fallback (local AI)
-powershell -ExecutionPolicy Bypass -File "C:\Multimedia Labs\Project\backend\start_local_ai.ps1"
+# everything (local AI, backend, dashboard); must end with "OK" and print the phone address
+powershell -ExecutionPolicy Bypass -File "C:\Multimedia Labs\Project\start_all.ps1"
 ```
 
-Phone: open World Voice AI. With "Start the assistant hands-free" on, it starts the camera,
-streams and listens by itself. Check the dashboard header: Backend online, Phone live, AI
-model, Voice.
+- Dashboard for the projector: http://127.0.0.1:5173 (laptop only).
+- Phone: **Settings > Server address** = the address printed by `start_all.ps1` (e.g. `http://192.168.0.105:8000`)
+  → **Test** must show *Connected* and *Laptop backend: build 4331353d49*.
+- With "Start the assistant hands-free" on, Live Assistant starts the camera and listens by itself.
+- Keep the backend window open (closing it stops the backend).
 
-## Demo script (about 8 minutes)
+## Demo script (about 10 minutes)
 
-| # | Show | Say / do | Dashboard tab |
-|---|---|---|---|
-| 1 | Hands-free start | Open the app: no button pressed; earcon "connected" | Live: video appears |
-| 2 | Current view | "What is in front of me?" | Live: latest answer + first-word time |
-| 3 | Reading a sign | point at a printed sign: "What does the sign say?" (Lebanese: "شو مكتوب عاللافتة؟") | Visual memory: the text |
-| 4 | Practical question | at a table: "What must I move to put my laptop here?" | Q&A |
-| 5 | Visual memory | turn away from the sign: "What was written on the sign I just passed?" | Q&A: the frame used |
-| 6 | Multilingual | same question in English, French, Lebanese | Q&A: language chips |
-| 7 | Warning (bonus) | point at a closed door / chair in the way, stay silent | Warnings: spoken, then withdrawn when you turn away |
-| 8 | Privacy | a framed photo of a face (or a volunteer who agrees) in view | Visual memory: "faces blurred" tag |
-| 9 | Image enhancement (bonus) | dim the light / point at a dark corner | Visual memory: "enhanced: brightened" |
-| 10 | Fallback | tab *AI, voice & network*: answer order and quotas; explain Groq / local fallback | System |
-| 11 | Stop | "Stop camera and microphone" button (TalkBack) | Live: offline |
+| # | Show | Say / do | Expected | Dashboard |
+|---|---|---|---|---|
+| 1 | Hands-free start | Open Live Assistant (no button) | Earcon, live video, "Listening" | Live: video |
+| 2 | Current view | "What is in front of me?" | Short description, first word after ~4-6 s | Live: answer + first-word time |
+| 3 | Reading a page | point at a book page (30-40 cm, steady): "Read this page." | The whole page, word for word | Q&A |
+| 4 | **Book memory** | turn the page: "Read this page."; turn away: "Read me the page about <its title> again." (ask by content - pages are listed newest first, so "the first page" can return the newest page; seen 2 Dec) | That page again, exactly | Q&A: answer based on P1/P2 |
+| 5 | **No invention** | "What did the page about volcanoes say?" (never shown) | "I don't have the text of that page - please show it to the camera" | Q&A |
+| 6 | Visual memory | after looking at a sign, turn away: "What was written on the sign I just passed?" | The sign text + roughly when | Q&A: the frame used |
+| 7 | Multilingual | the same in Lebanese ("شو كان مكتوب عاللافتة؟"), French, English | Answer in the language spoken | Q&A: language |
+| 8 | **Warning** (bonus) | point at a closed door / chair / cable on the floor in the walking path, stay silent | "Caution: … ahead of you" within ~5-10 s; not repeated within 45 s; withdrawn when you turn away | Warnings |
+| 9 | **Warning has priority** | start a long question and let a warning arrive | Warning first, then "Please repeat your question", listening resumes | Warnings |
+| 10 | **Held Ask** | tap Ask a Question while a warning plays | "Safety warning first. Listening will start right after it." - listening starts after the warning | - |
+| 11 | Repeat / Stop | tap Repeat Answer (also while it listens); Stop Speaking during an answer | Repeat at once; Stop silences the answer (never a warning) | - |
+| 12 | Privacy | a framed photo of a face (or a volunteer who agrees) | "a person"; stored frame blurred ("faces blurred" tag) | Visual memory |
+| 13 | Fallbacks | tab *AI, voice & network* | answer order, quotas, Groq / local fallback | System |
+| 14 | Stop | "Stop camera and microphone" | Queued warnings skipped; a question in flight cancelled, the answer stops; nothing spoken after (a warning already speaking finishes) | Live: offline |
+
+## Final demonstration checklist (tick before presenting)
+
+- [ ] `start_all.ps1` ended with "OK"; backend window open; dashboard opens.
+- [ ] Phone Settings > Test: Connected, backend build `4331353d49`; app build `FINAL-F1-2026-12-01` (Settings).
+- [ ] Start Camera: live video on the dashboard within a few seconds (not "Connection lost - retrying").
+- [ ] Access code set on both sides (shared network).
+- [ ] Phone volume up; TalkBack as planned.
+- [ ] A printed book page, a sign, and an obstacle (chair / closed door) ready.
+- [ ] Quota: dashboard System tab shows Gemini requests left (fresh after 10:00).
+- [ ] Backup video on the laptop desktop.
 
 ## If something fails
 
 | Problem | Do |
 |---|---|
-| Phone cannot connect | phone Settings > Test; use the hotspot; or USB `adb reverse` |
+| Settings > Test fails | same router? correct address? firewall script run? access code? |
+| Test works but "Connection lost - retrying" | the network blocks WebRTC (app phone's own hotspot, client isolation): switch to a router where both are clients |
 | "The AI services are busy" | quota or outage: the next provider answers automatically; show the System tab; if all fail, play the backup video |
-| Slow answers | normal on degraded networks (Gemini 2-8 s); mention the measured medians |
-| No sound | Repeat Answer; check the phone volume |
+| Slow answers / late warnings | normal when Gemini is slow (2-8 s); a Groq backup checks obstacles after 4 s |
+| No sound | Repeat Answer; phone volume |
 
 ## Backup video (record the evening before)
 
-Screen-record the phone (Android screen recorder, with sound) and the laptop (Xbox Game Bar:
-Win+Alt+R) while doing steps 1-9. Keep it on the laptop desktop.
+Screen-record the phone (Android screen recorder, with sound) and the laptop (Xbox Game Bar: Win+Alt+R)
+while doing steps 1-12. Keep it on the laptop desktop.
 
 ## Limitations to state honestly
 
-- An assistive tool, not a replacement for a white cane, guide dog or mobility training; it never
-  says a path is safe.
-- Free cloud tiers: Gemini 500 requests/day per model, Groq 1,000/day and 7,000 tokens/min,
-  Gemini TTS 10 answers/day per model. Answers take ~3-5 s normally, longer on slow networks or
-  when a fallback provider answers.
-- Face detection can miss very small or turned-away faces (those are not recognisable either).
-- Offline mode works on the laptop CPU with smaller models: slower and less accurate.
-
-## Team responsibilities
-
-Fill in `README.md` > Team responsibilities before submission.
+- An assistive tool, **not a navigation safety device** and not a replacement for a white cane, guide dog
+  or mobility training. Warnings can be late (5-25 s measured) or missed; it never says a path is safe.
+- Free cloud tiers: Gemini 500 requests/day per model (background work stops using a model when 250 /
+  150 are left), Groq 1,000/day, Gemini TTS ~10 answers/day; then Groq / the slower local model answer.
+- Hands-free cannot tell who is being spoken to: side conversation may be answered.
+- Two identical obstacles in the same direction give one warning.
+- Page memory lasts 30 minutes and only stores complete, clearly readable readings.
+- Face detection can miss very small or turned-away faces (those are not recognisable either); blurring
+  is slower when the laptop CPU is busy.
+- Works only where the phone and laptop share a network that allows device-to-device traffic.
+- No tests with blind or low-vision users yet; feedback comes from the team's own phone tests.

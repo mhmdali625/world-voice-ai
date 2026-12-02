@@ -69,8 +69,13 @@ def fresh_budget(tmp: Path) -> quota.GeminiBudget:
     b = quota.GeminiBudget(state_path=tmp / "quota_state.json")
     vision.budget = b
     vision._unavailable_until.clear()
-    vision._cooling_until.clear()
+    vision._cooling.clear()
+    vision.neterrors.probe_once = _cloud_reachable     # no real network check in this test
     return b
+
+
+async def _cloud_reachable() -> bool:
+    return True
 
 
 async def main() -> None:
@@ -108,7 +113,7 @@ async def main() -> None:
     c = FakeClient({})
     await vision.generate(c, ["q"], None, "user")
     check(c.calls == ["model-b"], "a model that timed out is paused (not retried on every question)",
-          f"calls {c.calls}, cooling {sorted(vision._cooling_until)}")
+          f"calls {c.calls}, cooling {sorted(vision._cooling)}")
 
     b = fresh_budget(tmp / "4")
     for m in config.VISION_MODELS:

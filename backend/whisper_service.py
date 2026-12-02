@@ -22,6 +22,7 @@ the same recordings (see benchmark.py).
 """
 
 import asyncio
+import os
 import re
 import time
 
@@ -33,6 +34,7 @@ from hedge import hedged
 
 
 MAX_AUDIO_BYTES = 6 * 1024 * 1024
+NO_SPEECH_PROB = 0.6           # every segment above this -> not a question (prompt echo)
 
 REQUEST_TIMEOUT = 30.0
 
@@ -230,6 +232,18 @@ async def transcribe_bytes(
     if not transcript:
         raise HTTPException(422, "No speech could be recognized.")
 
+    # Second guard after the speech gate (speech_gate.py): Whisper itself says every
+    # segment is probably not speech -> the text is its prompt continued on noise
+    # (phone test: "sho fi edeme" = our prompt's "شو في قدامي"), not a question.
+    segments = getattr(result, "segments", None) or []
+    probs = [s.get("no_speech_prob") if isinstance(s, dict) else getattr(s, "no_speech_prob", None)
+             for s in segments]
+    probs = [p for p in probs if isinstance(p, (int, float))]
+    if probs and min(probs) >= NO_SPEECH_PROB:
+        print(f"[WHISPER] transcript rejected as no speech (no_speech_prob >= {min(probs):.2f}): "
+              f"{transcript[:40]!r}", flush=True)
+        raise HTTPException(422, "No speech in the recording.")
+
     return {
         "transcript": transcript,
         "detected_language": language,
@@ -361,8 +375,41 @@ async def _verify_language(primary, check_task, check_language: str) -> dict:
 router = APIRouter(tags=["Speech Recognition"])
 
 
+# Photo Mode offline (APK #7 phone test): the question stayed on "Whisper is transcribing" -
+# this route only knew Groq (30-s timeout, 1 retry: ~60 s before failing while the phone gives
+# up after 30 s). Now: offline -> the laptop's own faster-whisper at once; online, Groq gets
+# CLOUD_WAIT_S and any Groq failure (network, quota, server, timeout) falls back to it.
+CLOUD_WAIT_S = float(os.getenv("WV_TRANSCRIBE_CLOUD_WAIT", "12"))
+LOCAL_ASR_TIMEOUT_S = 15.0     # + CLOUD_WAIT_S stays under the phone's 30-s limit
+_LANGUAGE_NAMES = {"en": "english", "fr": "french", "ar": "arabic"}
+
+
+async def _local_transcript(audio_bytes: bytes, why: str) -> dict:
+    import local_ai
+
+    started = time.perf_counter()
+    try:
+        text, language = await asyncio.wait_for(local_ai.transcribe(audio_bytes), LOCAL_ASR_TIMEOUT_S)
+    except asyncio.TimeoutError as error:
+        raise HTTPException(504, "Offline speech recognition took too long. Please ask again.") from error
+    except Exception as error:  # noqa: BLE001
+        raise HTTPException(503, f"Offline speech recognition failed ({type(error).__name__}).") from error
+    seconds = round(time.perf_counter() - started, 3)
+    print(f"[WHISPER] local faster-whisper ({why}) | {language} | {seconds:.2f}s | "
+          f"steps={local_ai.last_asr_steps}", flush=True)
+    if not text.strip():
+        raise HTTPException(422, "No speech could be recognized.")
+    return {"transcript": text.strip(), "detected_language": _LANGUAGE_NAMES.get(language, language),
+            "source": "local", "model": "faster-whisper (local)", "fallback_reason": why,
+            "timings": {"asr_api": seconds, "local_asr_steps": dict(local_ai.last_asr_steps)}}
+
+
 @router.post("/transcribe")
 async def transcribe(audio: UploadFile = File(...)):
+    import diagnostics
+    import local_ai
+    from neterrors import probably_offline
+
     started = time.perf_counter()
 
     mime_type = (audio.content_type or "").split(";")[0].lower().strip()
@@ -370,9 +417,43 @@ async def transcribe(audio: UploadFile = File(...)):
         audio_bytes = await audio.read(MAX_AUDIO_BYTES + 1)
     finally:
         await audio.close()
+    if not audio_bytes:
+        raise HTTPException(400, "Audio recording is empty.")
+    if len(audio_bytes) > MAX_AUDIO_BYTES:
+        raise HTTPException(413, "Audio exceeds 6 MB.")
 
-    result = await transcribe_bytes(audio_bytes, mime_type)
+    local_ok = await local_ai.available(local_ai.SIDECAR_URL)
+    result: dict | None = None
+    why = ""
+    if probably_offline() and local_ok:
+        why = "offline"
+    else:
+        try:
+            result = await (asyncio.wait_for(transcribe_bytes(audio_bytes, mime_type), CLOUD_WAIT_S)
+                            if local_ok else transcribe_bytes(audio_bytes, mime_type))
+        except HTTPException as error:
+            if error.status_code in (400, 413, 422) or not local_ok:
+                diagnostics.record("photo", "transcribe_failed", "", status=error.status_code,
+                                   why=str(error.detail)[:80], s=round(time.perf_counter() - started, 2))
+                raise
+            why = f"cloud: {error.detail}"
+        except asyncio.TimeoutError:
+            why = f"cloud: no result within {CLOUD_WAIT_S:.0f} s"
+        except Exception as error:  # noqa: BLE001 - network down etc.
+            if not local_ok:
+                raise HTTPException(502, "Could not connect to the speech recognition service.") from error
+            why = f"cloud: {type(error).__name__}"
+    if result is None:
+        try:
+            result = await _local_transcript(audio_bytes, why)
+        except HTTPException as error:
+            diagnostics.record("photo", "transcribe_failed", "", status=error.status_code, asr="local",
+                               why=f"{why}; {str(error.detail)[:60]}", s=round(time.perf_counter() - started, 2))
+            raise
     result["timings"]["asr_total"] = round(time.perf_counter() - started, 3)
+    diagnostics.record("photo", "transcribed", "", asr=result.get("source", "groq"),
+                       fallback=why or None, chars=len(result["transcript"]),
+                       language=result.get("detected_language"), s=result["timings"]["asr_total"])
     return result
 
 

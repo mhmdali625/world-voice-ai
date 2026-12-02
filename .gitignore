@@ -26,3 +26,14 @@ venv/
 *.bak
 /backend/test_dashboard*.png
 /backend/quota_state.json
+
+# Local debugging tools that read PRIVATE data (memory database, phone diagnostics, camera fixtures)
+backend/check_memory_apk9.py
+backend/check_same_place_real.py
+backend/check_voice_rules_real.py
+backend/inspect_memory.py
+backend/probe_fola.py
+backend/probe_reading.py
+
+# Private team material (kept locally, not published)
+/presentation/

@@ -77,6 +77,9 @@ ACCESS_TOKEN = os.getenv("WV_ACCESS_TOKEN", "").strip()
 # VISION MODEL
 # ========================================
 
+# Photo Mode OCR: HIGH media resolution (more image detail for small/handwritten text).
+PHOTO_MEDIA_RESOLUTION_HIGH = os.getenv("WV_PHOTO_MEDIA_HIGH", "1") == "1"
+
 VISION_MODEL = os.getenv(
     "WV_VISION_MODEL",
     "gemini-3.5-flash-lite",
@@ -97,6 +100,13 @@ VISION_THINKING_LEVEL = os.getenv(
 VISION_MAX_OUTPUT_TOKENS = _int(
     "WV_VISION_MAX_TOKENS",
     2048,
+)
+
+# Full-page reading (APK #5: a five-paragraph page): a page in Arabic plus the JSON and the
+# model's thinking tokens can pass 2048. A cap is not a cost: only generated tokens count.
+READING_MAX_OUTPUT_TOKENS = _int(
+    "WV_READING_MAX_TOKENS",
+    4096,
 )
 
 VISION_TIMEOUT_SECONDS = _float(
@@ -272,6 +282,10 @@ TTS_SWITCH_AFTER = _float("WV_TTS_SWITCH_AFTER", 4.0)
 # voice. Fola is normally ready in 1.5-2.2 s, so it still wins; a slow
 # Fola now costs 2.5 s instead of 4 s before Rami takes the answer.
 LIVE_TTS_SWITCH_AFTER = _float("WV_LIVE_TTS_SWITCH_AFTER", 2.5)
+# APK #6: answers played as a LIVE stream (unknown length) could stay on "Stop Speaking";
+# finished audio never did. Wait up to this many seconds for the complete audio before
+# starting a live stream (0 = always stream as soon as possible).
+TTS_FINITE_WAIT_S = _float("WV_TTS_FINITE_WAIT", 2.0)
 
 AZURE_SPEECH_KEY = os.getenv("AZURE_SPEECH_KEY", "").strip()
 

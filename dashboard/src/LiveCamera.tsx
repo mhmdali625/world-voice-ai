@@ -30,6 +30,7 @@ export default function LiveCameraReceiver({ device }: { device: string | null }
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   const [enabled, setEnabled] = useState(true);
+  const rotationRef = useRef(0);
 
   const [videoStatus, setVideoStatus] =
     useState<VideoStatus>('connecting');
@@ -148,18 +149,24 @@ export default function LiveCameraReceiver({ device }: { device: string | null }
           video.videoWidth > 0 &&
           video.videoHeight > 0
         ) {
-          const scale = Math.min(
-            width / video.videoWidth,
-            height / video.videoHeight
-          );
+          // The phone UI is locked to portrait: it reports how it is
+          // physically held, and the video is turned upright for display
+          // only (stored / analysed frames are already turned on the server).
+          const rotation = rotationRef.current;
+          const sideways = rotation === 90 || rotation === 270;
+          const shownW = sideways ? video.videoHeight : video.videoWidth;
+          const shownH = sideways ? video.videoWidth : video.videoHeight;
+          const scale = Math.min(width / shownW, height / shownH);
 
           const drawWidth = video.videoWidth * scale;
           const drawHeight = video.videoHeight * scale;
-          const x = (width - drawWidth) / 2;
-          const y = (height - drawHeight) / 2;
 
           try {
-            ctx.drawImage(video, x, y, drawWidth, drawHeight);
+            ctx.save();
+            ctx.translate(width / 2, height / 2);
+            ctx.rotate((-rotation * Math.PI) / 180);     // counter-clockwise, like the server
+            ctx.drawImage(video, -drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight);
+            ctx.restore();
 
             if (!hasVideoFrame) {
               hasVideoFrame = true;
@@ -330,7 +337,9 @@ export default function LiveCameraReceiver({ device }: { device: string | null }
           stalled: boolean;
           session_id: string | null;
           device: string;
+          rotation?: number;
         } = await response.json();
+        rotationRef.current = status.rotation ?? 0;
 
         if (!active) {
           return;

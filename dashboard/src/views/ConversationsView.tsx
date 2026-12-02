@@ -41,6 +41,16 @@ export default function ConversationsView({ rows }: { rows: QaRow[] }) {
                     {row.evidence && <span className={`chip ${row.evidence}`}>evidence {row.evidence}</span>}
                     {row.answer_language && <span className="chip">{row.answer_language}</span>}
                     {used.model && <span className="chip">{used.model}</span>}
+                    {used.latency && (
+                      <span className="chip" title="First word = answer on the server + voice start + phone/network">
+                        voice {used.latency.tts_provider} {used.latency.tts_first_audio_s ?? '?'} s
+                        {used.latency.tts_attempts.filter(t => t.outcome !== 'spoke').map(t => ` (skipped ${t.provider}: ${t.outcome}, ${t.s} s lost)`).join('')}
+                        {` · phone/network ${used.latency.phone_and_network_s} s`}
+                      </span>
+                    )}
+                    {used.fallbackReasons.length > 0 && (
+                      <span className="chip" title="Why the faster providers could not answer">fallback: {used.fallbackReasons.join(' · ')}</span>
+                    )}
                     {used.current && <span className="chip">current view</span>}
                     <span className="chip">{row.device}</span>
                   </div>

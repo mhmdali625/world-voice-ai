@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import type { MemoryFrame, MemoryStats } from '../api';
 import { BACKEND_URL, ago, clock, usePoll } from '../api';
@@ -7,6 +7,13 @@ import { BACKEND_URL, ago, clock, usePoll } from '../api';
 // recognised in each, search by meaning or keyword, and Clear Memory.
 
 type Props = { device: string | null; stats: MemoryStats | null };
+
+function engineName(source: string): string {
+  if (source === 'local') return 'analysed locally (Qwen)';
+  if (source === 'reused') return 'same scene: analysis reused';
+  if (source.startsWith('groq')) return 'analysed by Groq';
+  return `analysed by ${source}`;
+}
 
 function FrameCard({ f }: { f: MemoryFrame }) {
   return (
@@ -25,6 +32,12 @@ function FrameCard({ f }: { f: MemoryFrame }) {
           </>
         )}
         <span className="meta">
+          {f.match && <span className="chip">{f.match === 'meaning' ? 'matched by meaning' : 'matched by keyword'}</span>}
+          {f.status === 'analyzed' && f.analysis_source && (
+            <span className="chip" title="Engine that analysed this frame, and how long after capture">
+              {engineName(f.analysis_source)}{f.analysis_lag_s != null && f.analysis_source !== 'reused' ? ` · ${Math.round(f.analysis_lag_s)} s after capture` : ''}
+            </span>
+          )}
           {f.keep_reason && <span className="chip">{f.keep_reason}</span>}
           {f.enhanced && <span className="chip">enhanced: {f.enhanced}</span>}
           {(f.faces_blurred ?? 0) > 0 && <span className="chip">faces blurred: {f.faces_blurred}</span>}
@@ -43,13 +56,40 @@ export default function MemoryView({ device, stats }: Props) {
   const only = device ? `&device=${encodeURIComponent(device)}` : '';
   const frames = usePoll<{ frames: MemoryFrame[] }>(`/memory/frames?minutes=30&limit=60${only}`, 4000, refresh);
 
-  const search = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!query.trim()) { setResults(null); return; }
+  const [searched, setSearched] = useState('');
+  const [searching, setSearching] = useState(false);
+  const [searchMs, setSearchMs] = useState<number | null>(null);
+  const searchSeq = useRef(0);
+
+  const runSearch = async (q: string) => {
+    const seq = ++searchSeq.current;
+    if (!q.trim()) { setResults(null); setSearched(''); return; }
+    setSearching(true);
+    const started = performance.now();
     try {
-      const r = await fetch(`${BACKEND_URL}/memory/search?q=${encodeURIComponent(query)}&k=8${only}`);
-      setResults(r.ok ? ((await r.json()) as { results: MemoryFrame[] }).results : []);
-    } catch { setResults([]); }
+      const r = await fetch(`${BACKEND_URL}/memory/search?q=${encodeURIComponent(q)}&k=8${only}`);
+      const found = r.ok ? ((await r.json()) as { results: MemoryFrame[] }).results : [];
+      if (seq !== searchSeq.current) return;           // a newer search replaced this one
+      setResults(found);
+      setSearched(q);
+      setSearchMs(Math.round(performance.now() - started));
+    } catch {
+      if (seq === searchSeq.current) { setResults([]); setSearched(q); }
+    } finally {
+      if (seq === searchSeq.current) setSearching(false);
+    }
+  };
+
+  // Live search while typing (debounced), plus the Search button / Enter.
+  useEffect(() => {
+    const timer = setTimeout(() => { void runSearch(query); }, 500);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query, device]);
+
+  const search = (event: React.FormEvent) => {
+    event.preventDefault();
+    void runSearch(query);
   };
 
   const clear = async () => {
@@ -99,13 +139,22 @@ export default function MemoryView({ device, stats }: Props) {
             <button className="btn secondary" onClick={() => setConfirm(true)}>Clear memory</button>
           )}
         </div>
-        <form onSubmit={e => { void search(e); }} role="search" style={{ marginBottom: 14 }}>
-          <input className="search" value={query} onChange={e => setQuery(e.target.value)}
-            placeholder="Search the memory by meaning or text, in any language (e.g. 'way out', 'chambre 12', 'مخرج')"
+        <form onSubmit={search} role="search" style={{ marginBottom: 14, display: 'flex', gap: 8 }}>
+          <input className="search" value={query} onChange={e => setQuery(e.target.value)} style={{ flex: 1 }}
+            placeholder="Search the memory by meaning or text, in any language (e.g. 'door', 'باب', 'chambre 12')"
             aria-label="Search the visual memory" />
+          <button className="btn" type="submit" disabled={searching}>{searching ? 'Searching...' : 'Search'}</button>
+          {results && (
+            <button className="btn secondary" type="button" onClick={() => setQuery('')}>Show latest</button>
+          )}
         </form>
+        <h3 style={{ margin: '0 0 4px' }}>
+          {results ? `Search results for "${searched}"` : 'Latest frames (newest first)'}
+        </h3>
         <p className="muted" aria-live="polite" style={{ minHeight: 18 }}>
-          {notice || (results ? `${results.length} result(s) for "${query}"` : frames.error ? `Memory unavailable (${frames.error})` : '')}
+          {notice || (results
+            ? `${results.length} analysed frame(s) found${searchMs != null ? ` in ${searchMs} ms` : ''} · only analysed frames can match`
+            : frames.error ? `Memory unavailable (${frames.error})` : 'Type to search; frames still waiting for analysis are listed here but cannot match yet.')}
         </p>
         {shown.length === 0 ? (
           <div className="empty">{results ? 'Nothing found.' : 'No frames yet. Start streaming from the phone.'}</div>

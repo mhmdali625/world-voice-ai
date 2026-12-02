@@ -216,6 +216,10 @@ export type LiveAnswer = {
   /** strong | weak | none: how well the camera evidence supports the answer. */
   evidence: 'strong' | 'weak' | 'none';
   memoryFrames: number;
+  /** What the answer was based on ("current view", "memory (25 seconds ago)", "..., small offline model"). */
+  basis: string;
+  /** Memory frames the answer actually used (not just attached). */
+  memoryUsed: number;
   serverTimings: Record<string, number>;
   roundTripSeconds: number;
   speechJob: SpeechJobRef | null;
@@ -228,6 +232,8 @@ export async function requestLiveAnswer(
     question: string;
     questionLanguage?: string | null;
     questionAudioUri?: string | null;
+    /** Why and how the phone sent this recording (VAD facts; diagnostics + server checks). */
+    recordingInfo?: Record<string, unknown>;
   },
   signal?: AbortSignal
 ): Promise<LiveAnswer> {
@@ -237,11 +243,18 @@ export async function requestLiveAnswer(
   formData.append('question_language', request.questionLanguage ?? '');
   formData.append('speak', 'true');
   formData.append('device_id', getDeviceId());
+  if (request.recordingInfo) {
+    formData.append('recording_info', JSON.stringify(request.recordingInfo));
+  }
 
   if (request.questionAudioUri) {
     const audioFile = new File(request.questionAudioUri);
     if (audioFile.exists && audioFile.size > 0) {
       formData.append('question_audio', audioFile);
+    } else if (!request.question.trim()) {
+      // A missing / empty recording file (interrupted recorder) is never sent
+      // as an empty question: nothing was recorded.
+      throw new Error('No recording');
     }
   }
 
@@ -289,6 +302,8 @@ export async function requestLiveAnswer(
       evidence:
         data.evidence === 'strong' || data.evidence === 'weak' ? data.evidence : 'none',
       memoryFrames: Array.isArray(data.memory_frames) ? data.memory_frames.length : 0,
+      basis: typeof data.basis === 'string' ? data.basis : '',
+      memoryUsed: typeof data.memory_used === 'number' ? data.memory_used : 0,
       serverTimings:
         typeof data.timings === 'object' && data.timings !== null
           ? (data.timings as Record<string, number>)

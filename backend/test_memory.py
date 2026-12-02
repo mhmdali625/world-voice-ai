@@ -6,6 +6,18 @@ retention, Gemini batch OCR/objects, search by meaning and time).
   .venv\\Scripts\\python test_memory.py --live   + real Gemini analysis (2-3 requests)
 """
 
+# Offline unless --live (30 Nov 2026: these suites spent Gemini/Groq quota through inherited
+# keys and wrote test events into the real diagnostics files). Must run before backend imports.
+# ONLY when this file is the test being run: test_assistant_flow / test_multi_device import `font`
+# from here, and an import-time key wipe left their servers without a key (/ask -> 503).
+import os as _os, sys as _sys, tempfile as _tempfile
+if __name__ == "__main__":
+    _os.environ["WV_DIAG_DIR"] = _tempfile.mkdtemp(prefix="wv_test_diag_")
+    _os.environ["WV_QUOTA_STATE"] = _os.path.join(_tempfile.mkdtemp(prefix="wv_test_quota_"), "quota_state.json")
+    if "--live" not in _sys.argv:
+        _os.environ["GEMINI_API_KEY"] = ""
+        _os.environ["GROQ_API_KEY"] = ""
+
 import asyncio
 import random
 import sys

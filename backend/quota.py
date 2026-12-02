@@ -36,6 +36,8 @@ QUIET_AFTER_USER_S = 3.0
 DAILY_LIMIT = int(os.getenv("WV_GEMINI_RPD", "500"))                 # per model, measured
 _PRESENTATION = os.getenv("WV_PRESENTATION_MODE", "0").strip() in {"1", "true", "yes"}
 USER_DAILY_RESERVE = int(os.getenv("WV_USER_DAILY_RESERVE", "350" if _PRESENTATION else "250"))  # never used by background work
+PROBE_MINUTE_SLOTS = int(os.getenv("WV_PROBE_MINUTE_SLOTS", "1"))   # per-minute background slots kept for obstacle checks
+PROBE_DAILY_RESERVE = min(USER_DAILY_RESERVE, int(os.getenv("WV_PROBE_DAILY_RESERVE", "150")))
 STATE_PATH = Path(os.getenv("WV_QUOTA_STATE") or Path(__file__).resolve().parent / "storage" / "quota_state.json")
 
 
@@ -147,16 +149,24 @@ class GeminiBudget:
         self.stats["daily_exhausted"] += 1
         self._save()
 
-    def background_allowed(self, model: str | None = None) -> bool:
+    def background_allowed(self, model: str | None = None, probe: bool = False) -> bool:
+        """`probe`: an obstacle check for a warning. APK #7: memory analysis had used the background
+        share (213 calls), so every obstacle check was refused for the rest of the day; probes keep
+        a smaller daily reserve for questions (PROBE_DAILY_RESERVE) and are counted as background."""
         now = time.monotonic()
         self._prune(now)
+        reserve = PROBE_DAILY_RESERVE if probe else USER_DAILY_RESERVE
+        # Per minute: memory analysis leaves PROBE_MINUTE_SLOTS free for obstacle checks (APK #7-#9:
+        # 252 checks skipped while frame analysis filled the background minute). The provider total
+        # (per_minute) and the question reserve are unchanged; probes may use the whole background share.
+        minute_cap = self.per_minute - self.reserve - (0 if probe else PROBE_MINUTE_SLOTS)
         allowed = (
             now >= self.blocked_until
             and self.user_inflight == 0
             and now - self.last_user_at >= QUIET_AFTER_USER_S
-            and self.used_last_minute(model) < self.per_minute - self.reserve
+            and self.used_last_minute(model) < minute_cap
             and (model is None or (not self.exhausted(model)
-                                   and self.remaining_today(model) > USER_DAILY_RESERVE))
+                                   and self.remaining_today(model) > reserve))
         )
         if not allowed:
             self.stats["background_deferred"] += 1

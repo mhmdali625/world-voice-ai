@@ -1,9 +1,22 @@
 import type { Warning } from '../api';
 import { ago, clock, usePoll } from '../api';
 
-// Spoken obstacle warnings: valid now and earlier. A warning is spoken only
-// while the camera still shows the obstacle, expires after 10 s and is not
-// repeated within 45 s.
+// Obstacle warnings: valid now and earlier, with what happened to each one
+// (detected -> generated -> delivered to the phone -> displayed -> spoken, or
+// expired / withdrawn / skipped with the reason). A warning is spoken only
+// while the camera still shows the obstacle; it is not repeated within 45 s
+// of being DELIVERED (an unheard warning does not block the next one).
+
+function lifecycle(w: Warning): string {
+  const s = (v: number | null | undefined) => (v == null ? null : `${v.toFixed(1)} s`);
+  const parts = [
+    w.detected_after_s != null ? `detected ${s(w.detected_after_s)} after capture` : null,
+    s(w.delivered_after_s) ? `delivered +${s(w.delivered_after_s)}` : null,
+    s(w.displayed_after_s) ? `displayed +${s(w.displayed_after_s)}` : null,
+    s(w.spoken_after_s) ? `spoken +${s(w.spoken_after_s)}` : null,
+  ].filter(Boolean);
+  return parts.join(' · ');
+}
 
 export default function WarningsView({ device }: { device: string | null }) {
   const { data, error } = usePoll<{ warnings: Warning[] }>(
@@ -27,7 +40,7 @@ export default function WarningsView({ device }: { device: string | null }) {
       ) : (
         <div className="table-wrap">
           <table className="data">
-            <thead><tr><th>Time</th><th>Warning</th><th>Position</th><th>Phone</th><th>State</th></tr></thead>
+            <thead><tr><th>Time</th><th>Warning</th><th>Position</th><th>Phone</th><th>What happened</th></tr></thead>
             <tbody>
               {rows.map(w => (
                 <tr key={w.id}>
@@ -35,7 +48,12 @@ export default function WarningsView({ device }: { device: string | null }) {
                   <td>{w.message_en}</td>
                   <td>{w.position ?? '-'}{w.certain === false ? ' (uncertain)' : ''}</td>
                   <td>{w.device}</td>
-                  <td><span className={`badge ${w.active ? 'bad' : ''}`}>{w.active ? 'active' : 'expired'}</span></td>
+                  <td>
+                    <span className={`badge ${w.outcome === 'spoken' ? 'good' : w.active ? 'bad' : ''}`}>
+                      {w.outcome ?? (w.active ? 'active' : 'expired')}</span>
+                    <div className="small">{lifecycle(w)}</div>
+                    {w.reason ? <div className="small">{w.reason}</div> : null}
+                  </td>
                 </tr>
               ))}
             </tbody>

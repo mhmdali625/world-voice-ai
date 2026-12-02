@@ -58,7 +58,7 @@ and `mobile/package.json` are still unchanged by that round.
 ## 3. How to validate
 
 ```powershell
-cd "C:\Multimedia Labs\Project\backend"
+cd backend
 .venv\Scripts\python run_validation.py          # 25 offline checks, no API quota
 .venv\Scripts\python run_validation.py --live   # + 12 Groq / Gemini-vision checks (no TTS quota)
 cd ..\mobile
@@ -77,7 +77,6 @@ npx tsc --noEmit                                # typecheck
 
 ## 5. Azure / Rami round (2026-11-27)
 
-Checkpoint first: `C:\Multimedia Labs\Project-checkpoint-20261127-stable-before-azure`.
 
 | File | Change |
 |---|---|
@@ -95,8 +94,7 @@ naturalness change (tempo, endings, punctuation) or a different Arabic voice.
 
 ## 7. Live Assistant: stream, visual memory, questions, dashboard (2026-11-27)
 
-Checkpoint first: `C:\Multimedia Labs\Project-checkpoint-20261127-before-memory-features`
-(contains `backend/.env`: keep it local). Verified unchanged against it:
+Verified unchanged against the previous version:
 `local-relay/`, `mobile/package.json`, `mobile/package-lock.json`.
 New backend dependencies (already installed, pinned in `requirements.txt`): `aiortc==1.17.0`, `av==19.0.2`.
 
@@ -129,7 +127,6 @@ the same expected text.
 
 ## 8. Final mandatory round (2026-11-27, afternoon)
 
-Checkpoint first: `C:\Multimedia Labs\Project-checkpoint-20261127-before-final-mandatory`.
 No dependency added, nothing committed or pushed, no paid service.
 
 | File | Change |
@@ -148,7 +145,6 @@ No dependency added, nothing committed or pushed, no paid service.
 
 ## 9. Face privacy and photo retention (2026-11-27, evening)
 
-Checkpoint: `C:\Multimedia Labs\Project-checkpoint-20261127-before-face-privacy`.
 New dependency, with your approval: `opencv-python-headless==5.1.0.95` and `numpy==2.5.5`
 (pinned in requirements.txt), plus the model `backend/models/face_detection_yunet_2023mar.onnx`
 (OpenCV zoo, MIT, SHA-256 8F2383E4...2FA4).
@@ -167,9 +163,8 @@ it now runs in the background from this session (log: `backend/backend_server.lo
 
 ## 10. Final development plan (2026-11-27 night)
 
-Checkpoint: `C:\Multimedia Labs\Project-checkpoint-20261127-phase1-start`. Resume file: `PROGRESS.md`.
 Nothing committed or pushed; no paid service. Local AI files are outside the repository
-(`C:\Multimedia Labs\local-ai`: llama.cpp b12328, Qwen3.5 GGUF, Piper 1.8.0 + voices, faster-whisper,
+(`local-ai` folder: llama.cpp b12328, Qwen3.5 GGUF, Piper 1.8.0 + voices, faster-whisper,
 in their own Python environment, the backend's packages unchanged).
 
 | Area | Files | Change |

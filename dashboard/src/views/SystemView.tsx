@@ -1,5 +1,6 @@
 import type { DeviceStatus, MemoryStats, NetworkInfo, TtsQuota } from '../api';
 import { ago, usePoll } from '../api';
+import PhoneDiagnostics from './PhoneDiagnostics';
 
 // AI models and their daily quota, fallbacks, voices, phones and network
 // addresses. Technical details live here so the Live tab stays clean.
@@ -18,12 +19,15 @@ type Props = { stats: MemoryStats | null; tts: TtsQuota | null; devices: DeviceS
 
 export default function SystemView({ stats, tts, devices }: Props) {
   const network = usePoll<NetworkInfo>('/network', 15000);
+  // Which backend code is RUNNING (APK #8 audit: the phone talked to an old backend).
+  const health = usePoll<{ build?: string; started?: string }>('/health', 15000);
   const budget = stats?.gemini_budget;
   const vision = stats?.vision;
   const chain = vision?.chain ?? [];
 
   return (
     <div className="stack">
+      <PhoneDiagnostics />
       <section className="card" aria-labelledby="ai-title">
         <div className="card-head">
           <div>
@@ -85,13 +89,15 @@ export default function SystemView({ stats, tts, devices }: Props) {
             One voice per answer, never switched mid-answer.</p>
           <div className="table-wrap" style={{ marginTop: 10 }}>
             <table className="data">
-              <thead><tr><th>Provider</th><th>State</th></tr></thead>
+              <thead><tr><th>Provider</th><th>State</th><th>Since server start</th></tr></thead>
               <tbody>
                 {Object.entries(tts?.providers ?? {}).map(([name, p]) => (
                   <tr key={name}><td>{name}</td><td>{p.available === false
                     ? <span className="badge warn">paused{p.resets_in_s ? ` · ${Math.round(p.resets_in_s / 3600)} h` : ''}</span>
                     : p.configured === false ? <span className="badge">not configured</span>
-                      : <span className="badge good">available</span>}</td></tr>
+                      : <span className="badge good">available</span>}</td>
+                    <td className="small">{Object.entries(tts?.outcomes?.[name] ?? {})
+                      .map(([kind, n]) => `${kind.replace('_', ' ')}: ${n}`).join(' · ') || '-'}</td></tr>
                 ))}
               </tbody>
             </table>
@@ -100,6 +106,9 @@ export default function SystemView({ stats, tts, devices }: Props) {
 
         <section className="card" aria-labelledby="net-title">
           <h2 id="net-title">Connect a phone</h2>
+          <p><b>Backend build {health.data?.build ?? 'unknown (old backend)'}</b>
+            {health.data?.started ? ` - running since ${health.data.started}` : ''}
+            <span className="small"> (the phone shows the same id in Settings; phone diagnostics carry it)</span></p>
           <p className="muted">On the phone: Settings → Server address. {network.data?.access_code_required
             ? 'An access code is required.' : 'No access code is set (WV_ACCESS_TOKEN).'}</p>
           <ul className="qa">
@@ -136,8 +145,20 @@ export default function SystemView({ stats, tts, devices }: Props) {
               <tr><td>Analysis requests (frames)</td><td>{String(stats?.analysis.requests ?? '-')} ({String(stats?.analysis.frames ?? '-')})</td></tr>
               <tr><td>Waiting for quota</td><td>{String(stats?.analysis.waiting_for_quota ?? 0)}</td></tr>
               <tr><td>Faces blurred / frames checked</td><td>{stats?.privacy.faces ?? '-'} / {stats?.privacy.frames ?? '-'}</td></tr>
+              <tr><td>Analysed locally (last frame time)</td>
+                <td>{String(stats?.analysis.by_local ?? 0)}{stats?.analysis.local_last_s != null ? ` (${String(stats.analysis.local_last_s)} s)` : ''}</td></tr>
+              <tr><td>Fast obstacle checks (last time) / failed</td>
+                <td>{String(stats?.analysis.hazard_probes ?? 0)}{stats?.analysis.hazard_probe_last_s != null ? ` (${String(stats.analysis.hazard_probe_last_s)} s)` : ''} / {String(stats?.analysis.hazard_probe_failed ?? 0)}</td></tr>
+              <tr><td>Searchable later (embedding added after a network error)</td>
+                <td>{String(stats?.analysis.embeddings_backfilled ?? 0)}</td></tr>
               <tr><td>Warnings created / withdrawn / not repeated</td>
                 <td>{stats?.warnings.created ?? '-'} / {stats?.warnings.withdrawn ?? '-'} / {stats?.warnings.repeated ?? '-'}</td></tr>
+              <tr><td>Warnings delivered / displayed / spoken / skipped</td>
+                <td>{stats?.warnings.delivered ?? '-'} / {stats?.warnings.displayed ?? '-'} / {stats?.warnings.spoken ?? '-'} / {stats?.warnings.skipped ?? '-'}</td></tr>
+              <tr><td>Warnings expired: never delivered / delivered but not spoken</td>
+                <td>{stats?.warnings.expired_undelivered ?? '-'} / {stats?.warnings.expired_unspoken ?? '-'}</td></tr>
+              <tr><td>Obstacles seen / not in the path / frame too old / camera moved</td>
+                <td>{stats?.warnings.hazards_seen ?? '-'} / {stats?.warnings.not_obstacle ?? '-'} / {stats?.warnings.stale_frame ?? '-'} / {stats?.warnings.camera_moved ?? '-'}</td></tr>
             </tbody>
           </table>
         </section>

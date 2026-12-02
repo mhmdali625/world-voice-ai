@@ -105,7 +105,7 @@ async def main():
     base = f"http://127.0.0.1:{port}"
     log_path = HERE / "test_assistant_server.log"
     log = open(log_path, "w", encoding="utf-8")
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "WV_MEMORY_ANALYZE_EVERY": "6"}
+    env = {**os.environ, "WV_TTS_PROVIDERS": os.environ.get("WV_TEST_TTS_PROVIDERS", "azure"), "PYTHONIOENCODING": "utf-8", "WV_MEMORY_ANALYZE_EVERY": "6"}
     # Use a separate database so the test never touches real memory.
     test_store = HERE / "storage" / "memory_test"
     env["WV_MEMORY_DIR"] = str(test_store)

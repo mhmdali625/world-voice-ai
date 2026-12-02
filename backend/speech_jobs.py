@@ -40,6 +40,7 @@ complete WAV, instantly, with no API request.
 """
 
 import asyncio
+import os
 
 import httpx
 import struct
@@ -69,6 +70,19 @@ from tts_service import (
 router = APIRouter(tags=["Continuous Speech"])
 
 MIN_START_SECONDS = 1.0
+# DEVICE TEST ONLY, off by default (0): an Azure ANSWER fails with 504 after this many seconds of
+# audio, like the APK #10 S3 internet cut, so the phone's "answer interrupted" path can be tested
+# on the phone without cutting the router. Set only in a test backend's own process environment.
+FAULT_CUT_AFTER_S = float(os.getenv("WV_FAULT_TTS_CUT_AFTER_S", "0") or 0)
+
+# Obstacle warnings: Azure is used if its complete audio is ready within this time, else Piper.
+WARNING_AZURE_WINDOW_S = float(os.getenv("WV_WARNING_AZURE_WINDOW", "3.0"))
+# A late Azure warning voice may finish in the background (bounded) to be cached for the next
+# identical warning; the cache holds Azure audio only, in memory (lost on restart).
+WARNING_AZURE_BACKGROUND_S = float(os.getenv("WV_WARNING_AZURE_BACKGROUND", "20"))
+WARNING_CACHE_MAX = 50
+_warning_cache: "OrderedDict[tuple, bytes]" = OrderedDict()     # (text, language, azure voice) -> PCM
+_warning_inflight: dict = {}                                    # same key -> the Azure task making it
 EXO_START_BUFFER = 1.0          # media3 DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS (1000)
 RATE_MEASURE_SECONDS = 1.2      # audio needed before trusting a rate
 RECENT_WINDOW_SECONDS = 3.0     # window for the burst-proof rate
@@ -217,9 +231,110 @@ class SpeechPart:
 # JOB
 # ========================================
 
+def warning_cache_key(text: str, language: str) -> tuple:
+    """Exact text + language + the Azure voice that would speak it."""
+    locale, voice = tts_providers.AZURE_VOICES.get(language, tts_providers.AZURE_VOICES["und"])
+    return (text.strip(), language, config.AZURE_VOICE_OVERRIDES.get(language, voice))
+
+
+async def _collect_voice(provider: str, text: str, language: str) -> bytes:
+    pcm = bytearray()
+    async for piece in tts_providers.stream_pcm(text, language, provider=provider):
+        pcm += piece
+    if not pcm:
+        raise TTSError(502, f"{provider} returned no audio.", True)
+    return bytes(pcm)
+
+
+def _warning_azure_task(key: tuple, text: str, language: str) -> "asyncio.Future":
+    """ONE Azure generation per warning text at a time (a repeat while it runs shares it), bounded
+    by WARNING_AZURE_BACKGROUND_S; on success its audio is saved for identical warnings."""
+    running = _warning_inflight.get(key)
+    if running is not None and not running.done():
+        return running
+    task = asyncio.ensure_future(asyncio.wait_for(_collect_voice("azure", text, language),
+                                                  WARNING_AZURE_BACKGROUND_S))
+    _warning_inflight[key] = task
+
+    def finished(t: "asyncio.Future") -> None:
+        if _warning_inflight.get(key) is t:
+            del _warning_inflight[key]
+        if t.cancelled() or t.exception() is not None:   # failures are never cached
+            return
+        _warning_cache[key] = t.result()
+        _warning_cache.move_to_end(key)
+        while len(_warning_cache) > WARNING_CACHE_MAX:
+            _warning_cache.popitem(last=False)
+
+    task.add_done_callback(finished)
+    return task
+
+
+VOICE_WARMUP_WAIT_S = 60.0                      # how long to wait for the local voices to be loaded
+VOICE_WARMUP_SYNTH_S = 15.0                     # bound per warm-up sentence
+_WARMUP_TEXTS = {"ar-LB": "تجربة.", "en": "Test.", "fr": "Essai."}
+
+
+async def warm_up_voices() -> dict:
+    """
+    Background, after startup: make the EMERGENCY voice (Piper) fast for the first warning.
+    Measured (bench_piper_warmup.py / bench_piper_coldstart.py): the voices are already LOADED at
+    sidecar start, but the first warning after a restart took 1.61 s (then 0.33-0.37 s) - the
+    backend's first local request creates its HTTP client (1.30 s vs 0.49 s) and each voice's first
+    synthesis is slower (Arabic 0.76 s vs 0.31 s). So: wait until the voices are loaded, synthesise
+    one short throw-away sentence per language through the normal local path (the audio is
+    discarded: no speech job, nothing reaches the phone), and create the Azure HTTP client object
+    (no request is sent). Bounded; any failure only logs - the backend works exactly as before.
+    """
+    import local_ai
+    from tts_service import _client as azure_http_client
+
+    result: dict = {"azure_client": False, "voices": {}}
+    if tts_providers._configured("azure"):          # noqa: SLF001 - object only, no network request
+        azure_http_client()
+        result["azure_client"] = True
+    if not local_ai.SIDECAR_URL:
+        result["skipped"] = "no local voice service configured"
+        return result
+    deadline = time.perf_counter() + VOICE_WARMUP_WAIT_S
+    while True:
+        try:
+            r = await local_ai._client().get(f"{local_ai.SIDECAR_URL}/health", timeout=2.0)   # noqa: SLF001
+            if r.status_code == 200 and len(r.json().get("voices_loaded", [])) >= len(_WARMUP_TEXTS):
+                break
+        except (httpx.HTTPError, ValueError):
+            pass
+        if time.perf_counter() >= deadline:
+            result["skipped"] = f"local voices not ready within {VOICE_WARMUP_WAIT_S:.0f} s"
+            print(f"[VOICE WARM-UP] {result['skipped']}", flush=True)
+            return result
+        await asyncio.sleep(1.0)
+    for language, text in _WARMUP_TEXTS.items():
+        t = time.perf_counter()
+        try:
+            await asyncio.wait_for(local_ai.speak_pcm(text, language), VOICE_WARMUP_SYNTH_S)   # audio discarded
+            result["voices"][language] = round(time.perf_counter() - t, 2)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001 - warm-up is best effort
+            result["voices"][language] = f"failed: {type(error).__name__}"
+    print(f"[VOICE WARM-UP] {result}", flush=True)
+    return result
+
+
+async def cancel_warning_voices() -> None:
+    """Server shutdown: stop background Azure warning voices and wait for them (no orphans)."""
+    tasks = [t for t in _warning_inflight.values() if not t.done()]
+    for t in tasks:
+        t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    _warning_inflight.clear()
+
+
 class SpeechJob:
 
-    def __init__(self, text: str, language: str, switch_after: float | None = None):
+    def __init__(self, text: str, language: str, switch_after: float | None = None, warning: bool = False):
+        self.warning = warning                # obstacle warning: Azure vs Piper race (_run_warning)
         self.id = uuid.uuid4().hex
         self.text = text
         self.language = language
@@ -238,6 +353,9 @@ class SpeechJob:
         self.first_audio_at: float | None = None
         self.finished_at: float | None = None
         self.stream_started_at: float | None = None
+        self._ready_at: float | None = None          # first moment a live stream could start
+        # Latency diagnosis: every voice tried for this answer, outcome, seconds.
+        self.attempts: list[dict] = []
         self._changed = asyncio.Event()
 
         texts = split_into_parts(text, config.TTS_SPLIT)
@@ -245,7 +363,7 @@ class SpeechJob:
         self._assembled_part = 0              # part currently being appended
         self._assembled_offset = 0            # bytes of that part already appended
 
-        self.task = asyncio.create_task(self._run())
+        self.task = asyncio.create_task(self._run_warning() if warning else self._run())
 
     # ---------- generation ----------
 
@@ -273,8 +391,13 @@ class SpeechJob:
                 model = tts_providers.choose_model(provider)
                 self.model = model
                 has_next = attempt < len(candidates) - 1
+                tried_at = time.perf_counter()
                 try:
                     await self._generate_with_deadline(model, has_next)
+                    self.attempts.append({"provider": provider, "outcome": "spoke",
+                                          "start_s": round(tried_at - self.started, 2),
+                                          "s": round(time.perf_counter() - tried_at, 2)})
+                    _count(provider, "spoke")
                     break
                 except Exception as raw_error:  # noqa: BLE001
                     if not isinstance(raw_error, (TTSError, _TooSlow)) and not is_network_error(raw_error):
@@ -291,6 +414,11 @@ class SpeechJob:
                     if isinstance(error, TTSError) and error.status in {401, 403, 503}:
                         # Bad key / access problem: avoid retrying it on every answer.
                         tts_providers.block_provider(provider, 600, f"error {error.status}")
+                    self.attempts.append({"provider": provider, "start_s": round(tried_at - self.started, 2),
+                                          "outcome": "too slow" if isinstance(error, _TooSlow)
+                                          else f"error {error.status}",
+                                          "s": round(time.perf_counter() - tried_at, 2)})
+                    _count(provider, outcome_kind(error))
                     reason = (
                         f"not ready after {self.switch_after:.1f} s"
                         if isinstance(error, _TooSlow)
@@ -322,6 +450,66 @@ class SpeechJob:
             self._learn()
             self._log_summary()
             self._notify()
+
+    async def _run_warning(self) -> None:
+        """
+        Obstacle warning (normal answers never come here). Azure is the preferred voice (Rami /
+        Andrew / Henri by language); Piper is the emergency fallback.
+          - Saved Azure audio for this exact text + language + voice: used at once (no request).
+          - Otherwise Azure and Piper are generated together: Azure if its COMPLETE audio is ready
+            within WARNING_AZURE_WINDOW_S, else the Piper audio at the deadline (at once if Azure
+            fails). A late Azure keeps going in the background (bounded) and is SAVED for the next
+            identical warning - it is never played for this one.
+        Exactly one voice's audio becomes this job's audio (one finished file).
+        """
+        key = warning_cache_key(self.text, self.language)
+        cached = _warning_cache.get(key)
+        piper_task = azure_task = None
+        try:
+            if cached is not None:
+                _warning_cache.move_to_end(key)
+                self._deliver_warning("azure", cached, "cached")
+                return
+            piper_task = asyncio.ensure_future(_collect_voice("piper", self.text, self.language))
+            if tts_providers._configured("azure") and not tts_providers.provider_blocked_for("azure"):  # noqa: SLF001
+                azure_task = _warning_azure_task(key, self.text, self.language)
+            if azure_task is not None:
+                wait = max(0.0, WARNING_AZURE_WINDOW_S - (time.perf_counter() - self.started))
+                # shield: this job giving up never cancels the shared Azure task (it may fill the cache)
+                shielded = asyncio.shield(azure_task)
+                # Its result/error is read from azure_task itself; mark the wrapper's as handled.
+                shielded.add_done_callback(lambda f: f.cancelled() or f.exception())
+                await asyncio.wait({shielded}, timeout=wait)
+                if azure_task.done() and not azure_task.cancelled() and azure_task.exception() is None:
+                    self._deliver_warning("azure", azure_task.result(), "spoke")
+                    return
+                error = azure_task.exception() if azure_task.done() and not azure_task.cancelled() else None
+                self.attempts.append({"provider": "azure", "start_s": 0.0,
+                                      "outcome": (f"error {getattr(error, 'status', type(error).__name__)}" if error
+                                                  else "too slow (finishing in background for the cache)"),
+                                      "s": round(time.perf_counter() - self.started, 2)})
+            self._deliver_warning("piper", await piper_task, "spoke")
+        except asyncio.CancelledError:
+            self.error = (499, "Cancelled.")
+            raise
+        except Exception as error:  # noqa: BLE001 - never crash the server
+            print(f"[SPEECH JOB {self.id[:6]}] warning voice failed: {type(error).__name__}: {error}", flush=True)
+            self.error = (502, "Warning speech could not be generated.")
+        finally:
+            if piper_task is not None:                 # Piper not used / not needed: stop and wait for it
+                if not piper_task.done():
+                    piper_task.cancel()
+                await asyncio.gather(piper_task, return_exceptions=True)
+            self.done = True
+            self.finished_at = time.perf_counter()
+            self._notify()
+
+    def _deliver_warning(self, provider: str, audio: bytes, outcome: str) -> None:
+        self.attempts.append({"provider": provider, "start_s": 0.0, "outcome": outcome,
+                              "s": round(time.perf_counter() - self.started, 2)})
+        self.provider = provider
+        self.first_audio_at = time.perf_counter()
+        self.pcm = bytearray(audio)                    # ONE voice, complete -> one finite file
 
     async def _generate_with_deadline(self, model: str | None, has_next: bool) -> None:
         """
@@ -393,6 +581,10 @@ class SpeechJob:
                     part.record_arrival()
                     self._assemble()
                     self._notify()
+                    if (FAULT_CUT_AFTER_S > 0 and self.provider == "azure" and not self.warning
+                            and self.generated_seconds() >= FAULT_CUT_AFTER_S):
+                        # DEVICE TEST ONLY (off unless the test backend sets it): the APK #10 S3 cut.
+                        raise TTSError(504, "Azure speech timed out. (test fault)", False)
                 part.done = True
                 part.finished_at = time.perf_counter()
                 if len(part.pcm) % SAMPLE_WIDTH:
@@ -560,6 +752,28 @@ class SpeechJob:
             t += step
         return True
 
+    def start_ok(self) -> bool:
+        """
+        May the phone's player start now? APK #6 phone test: every answer stuck on
+        "Stop Speaking" was a LIVE stream (WAV header "6 hours", no length); finished
+        audio (exact header + Content-Length) always ended with didJustFinish (all Piper
+        answers, Azure 3b0f4a). So when the complete audio is due within
+        TTS_FINITE_WAIT_S of the moment a live stream could start, the phone waits for
+        it (measured: short Azure answers +1.1 s, bench_finite_audio.log). Longer
+        generations (long readings, Fola) still start live at once; the phone's
+        "past_end" rule covers them.
+        """
+        if self.done:
+            return bool(self.pcm)
+        if not self.pcm or not self.ready_to_start():
+            return False
+        now = time.perf_counter()
+        if self._ready_at is None:
+            self._ready_at = now
+        # A fixed wait (the generation-rate estimate is too pessimistic this early:
+        # measured, it never waited). Worst case +TTS_FINITE_WAIT_S, then live.
+        return now - self._ready_at >= config.TTS_FINITE_WAIT_S
+
     def _learn(self) -> None:
         if self.error or self.provider == "file":
             return
@@ -589,7 +803,9 @@ class SpeechJob:
             # The phone opens its player only when this is
             # true, so a failed job never triggers player
             # retries against the audio URL.
-            "ready_to_start": bool(self.pcm) and self.ready_to_start(),
+            "ready_to_start": self.start_ok(),
+            # True when the phone will receive a FINITE file (exact length in the header).
+            "finite": self.done and bool(self.pcm),
             "error": None if not self.error else {
                 "status": self.error[0],
                 "message": self.error[1],
@@ -597,6 +813,9 @@ class SpeechJob:
                 else round(self.retry_after_s),
             },
             "audio_seconds": round(self.audio_seconds(), 2),
+            # APK #10 (S3): Azure timed out at 104 of ~114 s; the stream simply ended and the
+            # phone reported a normal end. Audio + error = the answer is NOT complete.
+            "incomplete": self.is_incomplete(),
             "estimated_total_seconds": round(self.estimated_total_seconds(), 2),
             "generation_rate": None if rate is None else round(rate, 3),
             "part_rates": [None if p.rate() is None else round(p.rate(), 3) for p in self.parts],
@@ -609,6 +828,10 @@ class SpeechJob:
             "start_policy": config.TTS_START_POLICY,
         }
 
+    def is_incomplete(self) -> bool:
+        """Generation stopped with an error AFTER audio existed: the end of the text is missing."""
+        return bool(self.done and self.error and self.pcm and self.error[0] != 499)
+
     def _log_summary(self) -> None:
         s = self.status()
         print(
@@ -618,6 +841,17 @@ class SpeechJob:
             f"(per part {s['part_rates']}) | error={s['error']}",
             flush=True,
         )
+        if s["incomplete"]:
+            print(f"[SPEECH JOB {self.id[:6]}] INCOMPLETE: {s['audio_seconds']} s of about "
+                  f"{s['estimated_total_seconds']} s generated ({self.provider}); the phone tells the user",
+                  flush=True)
+            try:
+                import diagnostics
+                diagnostics.record("speech", "answer_incomplete", "", job=self.id[:6], provider=self.provider,
+                                   audio_s=s["audio_seconds"], estimated_s=s["estimated_total_seconds"],
+                                   chars=len(self.text), error=s["error"])
+            except Exception:  # noqa: BLE001 - diagnostics never break speech
+                pass
 
 
 # ========================================
@@ -639,9 +873,9 @@ def _prune() -> None:
             oldest.task.cancel()
 
 
-def create_job(text: str, language: str, switch_after: float | None = None) -> SpeechJob:
+def create_job(text: str, language: str, switch_after: float | None = None, warning: bool = False) -> SpeechJob:
     _prune()
-    job = SpeechJob(text, language, switch_after)
+    job = SpeechJob(text, language, switch_after, warning=warning)
     _jobs[job.id] = job
     print(
         f"[SPEECH JOB {job.id[:6]}] {job.provider} | {language} | {len(text)} chars | "
@@ -649,6 +883,38 @@ def create_job(text: str, language: str, switch_after: float | None = None) -> S
         flush=True,
     )
     return job
+
+
+# Why each voice spoke or handed over, since the server started (System tab):
+# distinguishes Fola's DAILY QUOTA from a per-minute RATE LIMIT, TOO SLOW for the
+# live deadline, NETWORK problems and other errors.
+VOICE_OUTCOMES: dict[str, dict[str, int]] = {}
+
+
+def outcome_kind(error: Exception) -> str:
+    if isinstance(error, _TooSlow):
+        return "too_slow"
+    status = getattr(error, "status", None)
+    message = str(getattr(error, "message", "")).lower()
+    if status == 429:
+        return "daily_quota" if ("quota" in message and "available again" in message) else "rate_limit"
+    if status == 599:
+        return "network"
+    return f"error_{status}"
+
+
+def _count(provider: str, kind: str) -> None:
+    book = VOICE_OUTCOMES.setdefault(provider, {})
+    book[kind] = book.get(kind, 0) + 1
+
+
+def job_summary(job_id: str) -> dict | None:
+    """Voice used, voices skipped (and time lost on them), first audio after the job started."""
+    job = _jobs.get(job_id)
+    if job is None:
+        return None
+    return {"tts_provider": job.provider, "tts_attempts": job.attempts,
+            "tts_first_audio_s": round(job.first_audio_at - job.started, 2) if job.first_audio_at else None}
 
 
 def get_job(job_id: str) -> SpeechJob:
@@ -689,13 +955,14 @@ def wav_header(data_size: int) -> bytes:
 async def _stream_audio(job: SpeechJob) -> AsyncIterator[bytes]:
     # Hold the first byte until playback can run to the end
     # without stalling (see START POLICY above).
-    while not job.ready_to_start():
+    while not job.start_ok():
         if job.done and not job.pcm:
             return          # failed before any audio: nothing to stream
-        await job.wait_for_change(0.5)
+        await job.wait_for_change(0.25)
 
     if job.stream_started_at is None:
         job.stream_started_at = time.perf_counter()
+        log_warning_voice(job)
         print(
             f"[SPEECH JOB {job.id[:6]}] stream starts at "
             f"{job.stream_started_at - job.started:.2f} s with "
@@ -786,6 +1053,8 @@ async def tts_quota():
         "next_answer_provider": tts_providers.choose_provider(),
         "providers": tts_providers.providers_state(),
         "gemini_models": quota_state(),
+        # Since the server started: why each voice spoke or handed over.
+        "outcomes": VOICE_OUTCOMES,
     }
 
 
@@ -794,8 +1063,27 @@ async def create_speech_job(request: TTSRequest):
     text = request.text.strip()
     if not text:
         raise HTTPException(400, "Speech text cannot be empty.")
-    job = create_job(text, request.language)
+    # Obstacle warning: Azure and Piper generated together, Azure if complete within
+    # WARNING_AZURE_WINDOW_S (_run_warning). Normal answers unchanged.
+    job = create_job(text, request.language, None, warning=request.urgent)
+
+    job.kind = "warning" if request.urgent else ""          # diagnostics only (log_warning_voice)
     return {**job_urls(job), **job.status()}
+
+
+def log_warning_voice(job: "SpeechJob") -> None:
+    """DIAGNOSTICS ONLY (no behaviour change): a warning's voice timeline, once, when its audio
+    stream starts - every provider attempt (start, outcome, seconds), first audio, stream start."""
+    if getattr(job, "kind", "") != "warning" or getattr(job, "_voice_logged", False):
+        return
+    job._voice_logged = True
+    import diagnostics
+    diagnostics.record("speech", "warning_voice", "", job=job.id[:6], provider=job.provider,
+                       attempts=list(job.attempts),
+                       first_audio_s=None if job.first_audio_at is None else round(job.first_audio_at - job.started, 2),
+                       stream_start_s=None if job.stream_started_at is None
+                       else round(job.stream_started_at - job.started, 2),
+                       done=job.done)
 
 
 @router.get("/tts/jobs/{job_id}")
@@ -834,10 +1122,19 @@ async def speech_job_audio(job_id: str, request: Request):
 
     # Fail fast with a real HTTP error if generation failed
     # before producing anything (e.g. quota reached).
-    while not job.done and not job.pcm:
-        await job.wait_for_change(0.5)
+    while not job.done and not job.start_ok():
+        await job.wait_for_change(0.25)
     if job.error and not job.pcm:
         raise HTTPException(job.error[0] if job.error[0] >= 400 else 502, job.error[1])
+    if job.done and job.pcm:
+        # Complete audio: one finite file with its exact length (APK #6: ends reliably).
+        if job.stream_started_at is None:
+            job.stream_started_at = time.perf_counter()
+            log_warning_voice(job)
+        usable = len(job.pcm) - len(job.pcm) % SAMPLE_WIDTH
+        return Response(content=wav_header(usable) + bytes(job.pcm[:usable]), media_type="audio/wav",
+                        headers={"Cache-Control": "no-store", "X-TTS-Provider": job.provider,
+                                 "Accept-Ranges": "bytes", "X-Finite": "1"})
 
     headers = {"Cache-Control": "no-store", "X-TTS-Provider": job.provider}
     if job.done:

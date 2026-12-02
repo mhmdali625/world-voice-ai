@@ -787,7 +787,9 @@ export default function App() {
           <WebRTCCameraTest
             onClose={() => setWebRtcTestOpen(false)}
             autoStart={true}
-            autoHandsFree={loadSettings().autoStart}
+            // Live Assistant = hands-free by default: listening starts with the stream
+            // (the user can switch it off; that choice is kept for this app session).
+            autoHandsFree={true}
           />
 
         </>

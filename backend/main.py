@@ -1,7 +1,9 @@
 ﻿import asyncio
+import io
 import secrets
 import time
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Literal
 
 from fastapi import (
@@ -19,6 +21,7 @@ from fastapi.responses import JSONResponse
 from google import genai
 from google.genai import errors, types
 
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field, ValidationError
 
 import config
@@ -39,6 +42,8 @@ from whisper_service import (
 )
 
 from speech_jobs import (
+    cancel_warning_voices,
+    warm_up_voices,
     create_job as create_speech_job,
     job_urls,
     router as speech_jobs_router,
@@ -49,11 +54,27 @@ from stream_service import hub as stream_hub, router as stream_router
 from memory_service import memory, router as memory_router
 
 import assistant_service
+import diagnostics
+import reading
 import local_ai
+import ocr_local
 import network
+import groq_vision
 import vision
+from neterrors import probably_offline
 
 from quota import budget
+
+# Photo Mode offline, the Windows OCR could not read the page cleanly (blurred, too far,
+# dim, handwriting): say so - never invented text, never "the daily quota" (APK #6/#7).
+PHOTO_CANNOT_READ = {
+    "en": "Offline, I couldn't read this photo reliably. Hold the page flat, closer, in good light, and take "
+          "another photo.",
+    "fr": "Hors ligne, je n'ai pas pu lire cette photo de façon fiable. Tenez la page à plat, plus près, avec "
+          "une bonne lumière, et reprenez une photo.",
+    "ar": "بدون إنترنت لم أستطع قراءة هذه الصورة بشكل موثوق. قرّب الصفحة وضعها مسطّحة في ضوء جيد والتقط صورة أخرى.",
+    "ar-LB": "بلا إنترنت ما قدرت إقرا هالصورة منيح. قرّب الورقة وخليها مسطّحة بضو منيح، وصوّر مرة تانية.",
+}
 
 
 # ========================================
@@ -186,6 +207,14 @@ or a mixture of these languages.
 Interpret the user's likely meaning
 rather than relying only on the literal
 words in the transcription.
+
+The phrases below are EXAMPLES OF MEANING
+only. Never output one of them as what the
+user said: a transcript (question_heard)
+must be the words actually spoken in the
+audio, in the script they were spoken in.
+If nothing was clearly said, there is no
+question.
 
 Recognize common Lebanese Arabic
 expressions such as:
@@ -328,9 +357,12 @@ Put the most important information in the
 first sentence, because the user starts
 hearing the answer before it is finished.
 
-When asked to read text, read the relevant
-visible text exactly, and say clearly if
-part of it is unreadable.
+When asked to read text, read the visible
+text exactly - ALL of it (the whole page,
+sign or label shown), whatever words the
+request uses, unless the user names one
+part - and say clearly if part of it is
+unreadable.
 
 Avoid unnecessary introductions.
 
@@ -710,6 +742,11 @@ async def lifespan(_: FastAPI):
     # Visual memory: live frames -> selection -> database.
     memory.start(gemini_client)
     stream_hub.callbacks.append(memory.on_frame)
+    import stream_service as _stream_service
+    lag_task = asyncio.create_task(_stream_service.monitor_loop_lag())   # diagnostics (/stream/status)
+    import neterrors as _neterrors
+    net_task = asyncio.create_task(_neterrors.monitor_connectivity())   # offline -> local AI at once
+    voice_warmup = asyncio.create_task(warm_up_voices())   # emergency voice ready for the first warning
 
     # Live assistant (/ask) shares the client and the tested helpers.
     assistant_service.configure(
@@ -730,10 +767,15 @@ async def lifespan(_: FastAPI):
 
     keepalive.cancel()
     photo_cleanup.cancel()
+    lag_task.cancel()
+    net_task.cancel()
+    voice_warmup.cancel()
+    await asyncio.gather(voice_warmup, return_exceptions=True)
 
     await stream_hub.close()
     await memory.stop()
 
+    await cancel_warning_voices()          # background Azure warning voices (speech_jobs)
     await close_tts_client()
     await close_groq_client()
 
@@ -899,6 +941,9 @@ app.include_router(memory_router)
 # Live assistant: answers from the current view + memory (/ask).
 app.include_router(assistant_service.router)
 
+# Phone + laptop runtime diagnostics for the physical tests (/diag/...).
+app.include_router(diagnostics.router)
+
 
 # ========================================
 # BASIC ROUTES
@@ -915,8 +960,12 @@ def home():
 @app.get("/health")
 def health():
 
+    import build_info
+
     return {
         "status": "ok",
+        # Which backend code is RUNNING (APK #8 audit: the phone talked to an old backend).
+        **build_info.info(),
         "vision_model": config.VISION_MODEL,
         "tts_model": config.TTS_MODEL,
         "tts_voice": config.TTS_VOICE,
@@ -1016,6 +1065,18 @@ async def analyze(
             detail="Gemini API key is not configured.",
         )
 
+    # OCR: the model gets an UPRIGHT photo (Android keeps the rotation in EXIF),
+    # high resolution for small / handwritten text (see reading.py). The original
+    # bytes are still what is blurred and saved.
+    original_bytes = image_bytes
+    try:
+        stage = time.perf_counter()
+        model_image = await asyncio.to_thread(reading.ocr_jpeg, image_bytes)
+        mark("ocr_prepare", stage)
+    except Exception as error:  # noqa: BLE001 - undecodable here: send as received
+        print(f"[AI] photo preparation failed ({type(error).__name__}); sending the original", flush=True)
+        model_image = None
+
 
     # ====================================
     # BLUR + SAVE  (runs in parallel with Gemini)
@@ -1040,12 +1101,15 @@ async def analyze(
     # ====================================
 
     generation_config = types.GenerateContentConfig(
-        system_instruction=AI_SYSTEM_INSTRUCTION,
+        system_instruction=AI_SYSTEM_INSTRUCTION + reading.READING_RULES + reading.FULL_READING_RULES,
         temperature=0.2,
-        max_output_tokens=config.VISION_MAX_OUTPUT_TOKENS,
+        max_output_tokens=max(config.VISION_MAX_OUTPUT_TOKENS, config.READING_MAX_OUTPUT_TOKENS),
         response_mime_type="application/json",
         response_schema=VisualAnswer,
     )
+    if config.PHOTO_MEDIA_RESOLUTION_HIGH:
+        # Photo Mode is where pages, labels and handwriting are read: full detail.
+        generation_config.media_resolution = types.MediaResolution.MEDIA_RESOLUTION_HIGH
 
     if config.VISION_THINKING_LEVEL in {"minimal", "low", "medium", "high"}:
         generation_config.thinking_config = types.ThinkingConfig(
@@ -1094,8 +1158,8 @@ async def analyze(
     contents.append(prompt_text)
     contents.append(
         types.Part.from_bytes(
-            data=image_bytes,
-            mime_type=content_type,
+            data=model_image or original_bytes,
+            mime_type="image/jpeg" if model_image else content_type,
         )
     )
 
@@ -1177,6 +1241,10 @@ async def analyze(
 
     async def ask_gemini():
         started = time.perf_counter()
+        if probably_offline():
+            # APK #7: offline Photo Mode waited on cloud calls that cannot succeed.
+            mark("gemini", started)
+            raise vision.NoCloudVision("offline (cloud skipped)")
         try:
             # User question: pauses background frame analysis.
             async with budget.user_request():
@@ -1221,6 +1289,113 @@ async def analyze(
         saved_filename = save_result
 
         print(f"[IMAGE SAVED] {saved_filename}", flush=True)
+
+
+    # ====================================
+    # GEMINI COULD NOT ANSWER -> GROQ (same chain idea as the Live Assistant)
+    # ====================================
+    # Photo mode has the question text (phone transcription) and the photo:
+    # Groq's vision model answers when no Gemini model can (quota, overload,
+    # timeout, network) instead of failing the question.
+
+    cloud_failed = (vision.NoCloudVision, asyncio.TimeoutError, errors.APIError)
+    offline_now = probably_offline()
+    if isinstance(gemini_result, cloud_failed) \
+            and question and groq_vision.usable() and not offline_now:
+        try:
+            def small_jpeg() -> bytes:
+                with Image.open(io.BytesIO(image_bytes)) as im:
+                    im = ImageOps.exif_transpose(im).convert("RGB")
+                    im.thumbnail((1024, 1024))
+                    out = io.BytesIO()
+                    im.save(out, format="JPEG", quality=85)
+                    return out.getvalue()
+            lang = assistant_service._lang_code(question_language)
+            started_groq = time.perf_counter()
+            data = await groq_vision.answer(question, lang, await asyncio.to_thread(small_jpeg), None, "", "")
+            timings["groq"] = round(time.perf_counter() - started_groq, 3)
+            timings["model"] = groq_vision.BUDGET_NAME
+            answer_lang = data.get("answer_language") if data.get("answer_language") in ("en", "fr", "ar", "ar-LB") else lang
+            gemini_result = SimpleNamespace(text=VisualAnswer(
+                answer=str(data["answer"]).strip(), answer_language=answer_lang, question_heard="").model_dump_json())
+            print(f"[AI] Gemini unavailable; photo answered by Groq in {timings['groq']} s", flush=True)
+        except Exception as error:  # noqa: BLE001 - keep the original error below
+            print(f"[AI] Groq fallback failed: {type(error).__name__}: {str(error)[:80]}", flush=True)
+
+    # Offline READING of a photo (APK #6: no offline reading at all). A full-resolution photo is
+    # sharp enough for the OCR built into Windows (live video frames are not); its text is used
+    # only if it reads cleanly (ocr_local quality gate). No question text (spoken, offline) = a
+    # reading is tried too: printed text is what this path can give.
+    if isinstance(gemini_result, (vision.NoCloudVision, asyncio.TimeoutError, errors.APIError)) \
+            and ocr_local.available() and (not question or reading.is_reading_request(question)):
+        def photo_for_ocr() -> bytes:
+            with Image.open(io.BytesIO(image_bytes)) as im:
+                im = ImageOps.exif_transpose(im).convert("RGB")
+                im.thumbnail((2400, 2400))
+                out = io.BytesIO()
+                im.save(out, format="JPEG", quality=92)
+                return out.getvalue()
+        started_ocr = time.perf_counter()
+        text, facts = await ocr_local.read_page(await asyncio.to_thread(photo_for_ocr), try_sideways=True)
+        timings["offline_ocr"] = round(time.perf_counter() - started_ocr, 3)
+        timings["offline_ocr_facts"] = facts
+        if text:
+            timings["model"] = "windows-ocr"
+            gemini_result = SimpleNamespace(text=VisualAnswer(
+                answer=text, answer_language=facts.get("language", "en"), question_heard="").model_dump_json())
+            print(f"[AI] cloud unavailable; photo text read offline (Windows OCR) in {timings['offline_ocr']} s",
+                  flush=True)
+
+    # Offline answer about the PHOTO (APK #7: Photo Mode had no offline path for ordinary
+    # questions): the same local model and answer checks as the Live Assistant, on the
+    # full photo. Reading requests stay with the OCR above (the 0.8B model echoed or invented
+    # page text, APK #6); if the OCR could not read it, an honest message, never invented text.
+    if isinstance(gemini_result, cloud_failed):
+        lang = assistant_service._lang_code(question_language)
+        asked_reading = reading.is_reading_request(question or "")
+        honest = None
+        if asked_reading or (not question and "offline_ocr" in timings):
+            honest = PHOTO_CANNOT_READ.get(lang, PHOTO_CANNOT_READ["en"])
+        elif question and await local_ai.available(local_ai.VLM_URL):
+            started_local = time.perf_counter()
+            answer_lang, request = local_ai.offline_request(question, lang)
+            try:
+                def photo_for_local() -> bytes:
+                    with Image.open(io.BytesIO(image_bytes)) as im:
+                        im = ImageOps.exif_transpose(im).convert("RGB")
+                        im.thumbnail((1024, 1024))
+                        out = io.BytesIO()
+                        im.save(out, format="JPEG", quality=88)
+                        return out.getvalue()
+                text = await asyncio.wait_for(
+                    local_ai.describe_image(question, request, answer_lang, lang,
+                                            await asyncio.to_thread(photo_for_local), "", timings,
+                                            started_local),
+                    timeout=local_ai.ANSWER_TIMEOUT_S)
+                timings["model"] = "local"
+                gemini_result = SimpleNamespace(text=VisualAnswer(
+                    answer=text, answer_language=answer_lang, question_heard="").model_dump_json())
+            except asyncio.TimeoutError:
+                honest = assistant_service.OFFLINE_UNAVAILABLE.get(lang, assistant_service.OFFLINE_UNAVAILABLE["en"])
+            except local_ai.LocalUnavailable as error:
+                say = error.say or assistant_service.OFFLINE_UNAVAILABLE
+                honest = say.get(lang) or say["en"]
+            except Exception as error:  # noqa: BLE001
+                print(f"[AI] local photo answer failed: {type(error).__name__}: {error}", flush=True)
+            timings["local_photo"] = round(time.perf_counter() - started_local, 3)
+        elif not question:
+            honest = assistant_service.NOT_UNDERSTOOD.get(lang, assistant_service.NOT_UNDERSTOOD["en"])
+        if honest is None and (offline_now or probably_offline()):
+            honest = assistant_service.OFFLINE_UNAVAILABLE.get(lang, assistant_service.OFFLINE_UNAVAILABLE["en"])
+        if honest is not None and isinstance(gemini_result, cloud_failed):
+            # Offline the cloud's quota is not the reason: say what really happened, spoken.
+            timings["model"] = timings.get("model") or "none"
+            gemini_result = SimpleNamespace(text=VisualAnswer(
+                answer=honest, answer_language=lang, question_heard="").model_dump_json())
+        diagnostics.record("photo", "offline_answer", "", model=timings.get("model"),
+                           reading=asked_reading, ocr_s=timings.get("offline_ocr"),
+                           local_s=timings.get("local_photo"), honest=honest is not None,
+                           rejected=timings.get("local_rejected"))
 
 
     # ====================================
@@ -1327,7 +1502,7 @@ async def analyze(
     mark("total", request_started)
 
     print(
-        f"[AI] {MODEL_NAME} | lang={answer_language} | "
+        f"[AI] {timings.get('model', MODEL_NAME)} | lang={answer_language} | "
         f"image={len(image_bytes) // 1024} KB | "
         f"answer={len(answer)} chars | "
         f"tokens in={getattr(usage, 'prompt_token_count', '?')} "
@@ -1352,13 +1527,27 @@ async def analyze(
 
     speech = None
 
+    # A literal reading is spoken in the language of the TEXT (APK #5: an English page read
+    # for a Lebanese question was voiced as Lebanese Arabic); see reading.speech_language.
+    reading_request = reading.is_reading_request(
+        (getattr(result, "question_heard", "") or "") + " " + (question or ""))
+    speech_language = reading.speech_language(answer, answer_language, reading_request)
+    try:
+        finish = str(response.candidates[0].finish_reason)
+    except Exception:  # noqa: BLE001
+        finish = "?"
+    if "MAX_TOKENS" in finish:
+        print(f"[AI] WARNING: answer cut by the output limit ({len(answer)} chars)", flush=True)
+    print(f"[AI] reading={reading_request} | speech language {speech_language} | finish {finish}", flush=True)
+
     if speak:
-        job = create_speech_job(answer, answer_language)
+        job = create_speech_job(answer, speech_language)
         speech = job_urls(job)
 
     server_timing = ", ".join(
         f"{name};dur={seconds * 1000:.0f}"
         for name, seconds in timings.items()
+        if isinstance(seconds, (int, float))      # skip "model" (a name, not a duration)
     )
 
     return JSONResponse(

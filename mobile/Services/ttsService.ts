@@ -34,6 +34,9 @@ export type NaturalSpeechRequest = {
   text: string;
 
   language: AiAnswerLanguage;
+
+  /** Obstacle warning: the server switches to the next voice sooner. */
+  urgent?: boolean;
 };
 
 
@@ -1054,12 +1057,23 @@ export type SpeechJobStatus = {
     retry_after_s?: number | null;
   } | null;
   audioSeconds: number;
+  /** The voice failed AFTER audio existed: the end of the text was never generated (APK #10 S3). */
+  incomplete: boolean;
   generationRate: number | null;
   firstAudioSeconds: number | null;
   streamStartedSeconds: number | null;
   totalGenerationSeconds: number | null;
   provider: string;
 };
+
+/** Job status JSON -> incomplete (the laptop's flag; derived the same way for an older laptop). */
+export function isIncompleteJob(data: {
+  incomplete?: unknown; done?: unknown; error?: { status?: number } | null; audio_seconds?: unknown;
+}): boolean {
+  if (typeof data.incomplete === 'boolean') return data.incomplete;
+  return Boolean(data.done) && Boolean(data.error) && data.error?.status !== 499 &&
+    Number(data.audio_seconds ?? 0) > 0;
+}
 
 export function speechJobFromPaths(paths: {
   id: string;
@@ -1085,7 +1099,7 @@ export async function createSpeechJob(
       'Content-Type': 'application/json',
       ...authHeaders(),
     },
-    body: JSON.stringify({ text, language: request.language }),
+    body: JSON.stringify({ text, language: request.language, urgent: request.urgent === true }),
   });
 
   if (!response.ok) {
@@ -1098,13 +1112,34 @@ export async function createSpeechJob(
   return speechJobFromPaths(await response.json());
 }
 
+// Phone test APK #5 ("Stop Speaking" stuck): this request had NO timeout. One
+// request that never returned (Wi-Fi hiccup while the camera streams) stopped
+// the status polling for good, so the player never learned that the answer was
+// complete. Every status request now ends within STATUS_TIMEOUT_MS.
+const STATUS_TIMEOUT_MS = 4000;
+
 export async function getSpeechJobStatus(
   job: SpeechJobRef
 ): Promise<SpeechJobStatus | null> {
 
-  const response = await fetch(job.statusUrl, {
-    headers: authHeaders(),
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error('Speech status timed out'));
+    }, STATUS_TIMEOUT_MS);
   });
+  let response: Awaited<ReturnType<typeof fetch>>;
+  try {
+    // Promise.race as well: the timeout holds even if a fetch ignores abort().
+    response = await Promise.race([
+      fetch(job.statusUrl, { headers: authHeaders(), signal: controller.signal }),
+      timeout,
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 
   if (response.status === 404) {
     return null;
@@ -1125,6 +1160,7 @@ export async function getSpeechJobStatus(
     model: typeof data.model === 'string' ? data.model : null,
     error: data.error ?? null,
     audioSeconds: Number(data.audio_seconds ?? 0),
+    incomplete: isIncompleteJob(data),
     generationRate: data.generation_rate ?? null,
     firstAudioSeconds: data.first_audio_s ?? null,
     streamStartedSeconds: data.stream_started_s ?? null,

@@ -67,6 +67,33 @@ class SessionDescription(BaseModel):
     device_id: str | None = None
 
 
+_lag_samples: list[tuple[float, float]] = []
+
+
+async def monitor_loop_lag(interval: float = 0.25) -> None:
+    """Measures how late the event loop wakes up (started by the app lifespan)."""
+    while True:
+        start = time.perf_counter()
+        await asyncio.sleep(interval)
+        lag = time.perf_counter() - start - interval
+        now = time.time()
+        _lag_samples.append((now, lag))
+        while _lag_samples and now - _lag_samples[0][0] > 60:
+            _lag_samples.pop(0)
+
+
+def loop_lag_max() -> float | None:
+    return round(max(l for _, l in _lag_samples), 3) if _lag_samples else None
+
+
+ROTATIONS = {90: Image.Transpose.ROTATE_90, 180: Image.Transpose.ROTATE_180, 270: Image.Transpose.ROTATE_270}
+
+
+class Orientation(BaseModel):
+    device_id: str | None = None
+    rotation: int
+
+
 FrameCallback = Callable[[Image.Image, float, str, str], Awaitable[None]]
 
 
@@ -92,6 +119,16 @@ class DeviceStream:
         self._busy = False
         self.dropped_samples = 0
         self.lock = asyncio.Lock()
+        # Physical orientation reported by the phone (accelerometer; the app UI
+        # is locked to portrait, so WebRTC always sends portrait-shaped frames).
+        # Degrees counter-clockwise that make the picture upright.
+        self.rotation = 0
+
+    def upright(self, image: Image.Image) -> Image.Image:
+        """Applied ONCE where frames become images, so the AI, OCR, memory, warnings and
+        dashboard snapshots all see the same upright picture. Lossless transpose (~1 ms)."""
+        op = ROTATIONS.get(self.rotation)
+        return image.transpose(op) if op is not None else image
 
     # ---------------- publisher (phone) ----------------
 
@@ -154,7 +191,7 @@ class DeviceStream:
                 if now - last_sample < SAMPLE_INTERVAL_S:
                     continue
                 last_sample = now
-                image = frame.to_image()
+                image = self.upright(frame.to_image())
                 self.latest = (image, now)       # always fresh, even while memory is busy
                 self.frames_sampled += 1
                 if self._busy:
@@ -219,6 +256,10 @@ class DeviceStream:
             "samples_skipped_busy": self.dropped_samples,
             "last_frame_age_s": round(now - self.last_frame_at, 1) if self.last_frame_at else None,
             "viewers": len(self.viewers),
+            "rotation": self.rotation,
+            # Worst event-loop delay of the last minute: frames queue up (and look "old")
+            # while the server is blocked, although the phone keeps sending.
+            "server_loop_lag_max_s": loop_lag_max(),
         }
 
     def latest_jpeg(self, max_side: int = 1280) -> bytes | None:
@@ -235,7 +276,7 @@ class DeviceStream:
         if self.last_decoded is None:
             return self.latest
         frame, at = self.last_decoded
-        return frame.to_image(), at
+        return self.upright(frame.to_image()), at
 
     def is_live(self) -> bool:
         return self.track is not None and self.last_frame_at is not None \
@@ -313,6 +354,20 @@ async def view(offer: SessionDescription):
     answer = await stream.view(offer)
     return {"sdp": answer.sdp, "type": answer.type, "session_id": stream.session_id,
             "device": stream.device}
+
+
+@router.post("/stream/orientation")
+async def orientation(body: Orientation):
+    """The phone reports how it is physically held (sent only when it changes)."""
+    if body.rotation not in (0, 90, 180, 270):
+        raise HTTPException(422, "rotation must be 0, 90, 180 or 270")
+    stream = hub.get(device_name(body.device_id))
+    if stream is None:
+        raise HTTPException(409, "This phone is not streaming.")
+    if stream.rotation != body.rotation:
+        print(f"[STREAM] {stream.device}: phone held at {body.rotation} deg -> frames turned upright", flush=True)
+    stream.rotation = body.rotation
+    return {"device": stream.device, "rotation": stream.rotation}
 
 
 @router.get("/stream/status")

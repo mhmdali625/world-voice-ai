@@ -663,3 +663,252 @@ Fola not generated (daily quota used up). Piper 1.8.0 local: 0.2-0.7 s per sente
 (first load 4.5 s), 300-550 MB RAM with 3 voices. Whisper intelligibility (objective filter only):
 Azure 0.84, Piper 0.82; Piper clearly worse on Lebanese with English/French words (0.38 vs 0.53);
 Piper's only Arabic voice is Jordanian. Recommendation: Piper = offline last resort only.
+
+## 19. Physical phone test fixes and local model choice (2026-11-27/28)
+Automated results only. **None of these is confirmed on the phone yet** (APK build #3 to be tested).
+
+| Area | Root cause found | Fix | Automated result |
+|---|---|---|---|
+| Photo mode failed | every successful `/analyze` returned HTTP 500 (model name formatted as a number in Server-Timing) | header skips non-numbers; Groq fallback when no Gemini model answers | `test_photo_fallback.py` 4/4 |
+| Hands-free not detecting the next question | speech threshold fixed once from the first 0.4 s, no ceiling (earcon tail / echo / noise -> above speech) | adaptive floor (20th percentile), threshold clamped -50..-30 dB, stalled-mic watchdog, silent re-arm | VAD harness 15/15 |
+| Black / frozen camera after reopening | no handling of the app going to the background | release camera on background, restart on return; stall watchdog via `/stream/status` | tsc + export (phone test pending) |
+| Sideways pictures | UI locked portrait + aiortc ignores orientation | accelerometer (expo-sensors) -> server turns frames upright once | orientation harness 11/11, `test_orientation.py` 10/10 (~11 ms/frame) |
+| No door warning | background analysis 50-420 s behind capture -> hazards rejected as stale | fast hazard probe on each new frame | `test_warnings.py --live` 24/24 |
+| "AI busy" with local Qwen up | one network error = "offline" -> Groq skipped | offline needs 2 failures in 30 s; reasons logged per question | quota 17/17 |
+| Memory search showed unanalysed frames | search only on Enter (latest frames shown) | button + live search, results header, engine per frame, embedding backfill | dashboard build |
+
+### Qwen3.5 2B vs 0.8B (llama.cpp CPU, 4 threads, same 14 questions, 512 px)
+| | 0.8B | 2B |
+|---|---|---|
+| Q&A automatic checks | 5/14 (fair ~6) | 11/14 (fair ~12) |
+| Arabic sign OCR | wrong | correct |
+| Lebanese questions | answered in English / nonsense | answered in Arabic (mostly formal wording) |
+| answer time (median) | 8.4 s | 18.9 s |
+| background analysis (1024 px) | OCR 5/6 + 1/1, obstacles 3/4, 25.6 s/frame | 52 s/frame; output did not fit the analysis format (accuracy unmeasured) |
+| peak RAM | 1.6 GB | 3.1 GB |
+Decision: 0.8B stays for background analysis; 2B only a candidate for slow offline Arabic answers (user decides).
+
+### Voice
+- Fola -> Azure handovers in all saved logs: 4x daily quota, 0x too slow. Quota block now persists across restarts
+  (first answer after a restart: 2.04 s -> 0.26 s, no wasted request); tests no longer use Fola.
+- Habibi-TTS (LEV mode, free demo): human-sounding but wrong Lebanese vowels (user); full diacritics made it worse;
+  free demo GPU allowance ran out after 7 samples. Stopped.
+- Audar-TTS Flash (free licence, run locally: Q4 GGUF on llama.cpp + Distill-NeuCodec, separate environment, nothing
+  uploaded), cloned from a 14 s consenting native Lebanese reference (the user's own voice; kept private, git-ignored):
+  - user verdict: much better than Habibi and Azure Rami, sounds like the speaker, Lebanese accent audible; but some
+    words mispronounced or omitted, syllables swallowed, and at times a Gulf rather than Lebanese accent.
+  - clarity round (48 samples): no premature truncation; lower temperature (0.5 / 0.35) and repetition penalty 1.0 were
+    worse (11/36 runs never ended); best: original settings + a natural comma pause or vowel marks on the hard words only;
+    codec round trip of the reference already loses detail (local check 0.38 -> 0.15).
+  - speed on this laptop (CPU, 4 threads): real-time factor ~3.7, 12-22 s per 4-5 s sentence (median 14.1 s), peak RAM
+    3.0 GB, ~3.5 of 8 logical cores.
+  - **Decision (user, 2026-11-28): Audar and Habibi stopped; no further TTS models.** Voices: Fola (Gemini TTS) primary,
+    Azure Rami online fallback, Piper (local) emergency offline fallback (`WV_TTS_PROVIDERS=gemini,azure,piper`).
+- Limitations kept: Fola's free tier is ~10 answers/day per model (then Rami); Piper's only Arabic voice is Jordanian
+  (offline emergency only); no free natural Lebanese voice runs fast enough on this laptop.
+
+## 20. Final bug-fix round after the APK #4 phone test (2026-11-28 afternoon)
+
+All numbers below are AUTOMATED (laptop) unless marked "phone". None of the fixes is phone-validated yet.
+
+**Root-cause evidence from the real phone data (dashboard / memory.db):**
+- Q&A records 12:34-13:06: "وين الكاميرا؟" (x2), "sho fi edeme", "وين اللابتوب؟" - all transcribed by Gemini's fast
+  path (`question_heard`) from recordings the user says were silent. Both Whisper prompts contained "شو في قدامي".
+- Offline Q&A 12:45-12:56: reasons `local model not validated for ar-LB` (English question, faster-whisper base
+  said "ar") and `local: no answer within the 20 s budget (10 s)` (cloud attempts used the first 10 s).
+- Memory replay of «شو كان في قدامي من شوي؟» at 13:06:32: attached MEMORY 1 = a frame 8 s old of the NEW view
+  (pending, same as the live camera); the shelves 26-33 s ago came second and were split into two scenes.
+- Local 0.8B analysis rows: `text` = "door", "mirror mirror mirror", "laptop sofa terrazzo floor" (object names);
+  no local row reported the closed door as a hazard (cloud rows did).
+- Piper (sidecar, measured): en 17.8 chars/s, fr 17.3, **ar 8.2** chars/s; pipeline 22.05 -> 24 kHz keeps the
+  duration exactly (6.10 s -> 6.05 s) -> the slowness is the Arabic voice, not the sample rate. After
+  `length_scale` 0.72: **ar 10.9 chars/s**, en 18.1 (unchanged).
+
+**New tests:**
+| Test | Result |
+|---|---|
+| `test_speech_gate.py` (AAC m4a like the phone; silence, room noise -62/-45 dBFS, clicks, 10 real questions x normal/quiet/noisy, 0.55-s word at -32 dBFS) | 37/37 (decode + check 10-120 ms) |
+| `test_alert_delivery.py` (unheard warning no longer blocks 45 s; delivered/displayed/spoken; skipped reason) | 11/11 |
+| `test_memory_scenes.py` (both real 13:06 / 13:08 cases rebuilt) | 7/7 |
+| `tests/speechPlayer.harness.cjs` (+ no didJustFinish with buffering end, silent player, 9-s stall not taken for the end) | 10/10 |
+| `probe_reading.py` (1 real request, flash-lite, HIGH media resolution, sideways EXIF photo of a "6 x" table) | 10/10 rows read literally, no "7 x" |
+| sidecar ASR language (26 test clips) | English clips 6/6 "en" (was the offline failure); Arabic/mixed as before; ~3.2 s each idle |
+
+**Regression (offline):** quota 17/17, memory 14/14, warnings 17/17, photo 4/4, access code 13/13, stream 11/11,
+orientation 10/10, privacy 20/20 (19/20 while an Android export ran in parallel: blur p95 timing only),
+Groq plan 5/5; mobile tsc, VAD 15/15, orientation 11/11, camera lifecycle 13/13, android export OK; dashboard tsc.
+
+**Offline voice-to-voice (`bench_voice_to_voice.py offline`, dead proxy + dead probe host, simulated phone stream
+decoding on the same CPU, 5 cached questions):**
+| Run | Correct | First word median / slowest | Notes |
+|---|---|---|---|
+| before this round (section 18) | 2/5 | 29-40 s | Lebanese -> "unavailable" |
+| run 1 (offline routing) | 3/5 | 39.7 / 45.1 s | cloud skipped at 0 s (`[NET] no internet` at start); local ASR 6-7 s + local VLM 18-24 s; English detected "en" |
+| run 2 (+timing points) | 2/5 | 35.0 / 46.5 s | 1 Lebanese timed out at 40 s (ASR 11 s); past questions answered from the CURRENT view (no memory analysis in this bench: `WV_LOCAL_BACKGROUND=0`) |
+Found with the timing points: `local_total` - (ASR + VLM) = ~5.6 s per question = **creating 4 httpx clients**
+(~0.9 s each on this laptop: TLS context) + health checks; Piper's first audio 3.0 s had the same cause. Fixed: one
+shared local client -> health checks 1.13 s -> 0.01 s, Piper 0.26 s for 2.1 s of audio. Expected offline first word
+~25-30 s (not re-benchmarked, to save time). The local 0.8B answer itself (18-24 s with the phone stream decoded on the
+same CPU) is the remaining limit; the phone plays a "still working" tone every 6 s while it waits.
+
+## 21. After the APK #5 phone test (2026-11-28 evening)
+Automated results only; **nothing here is confirmed on the phone yet** (APK #6).
+
+### Offline model: Qwen3.5 0.8B vs 2B (same production path, `bench_offline_models.py`)
+New local prompt (plain text, scene + counting rules), 768 px, max 160 tokens, llama.cpp CPU 4 threads, models
+run alone. Scenes: 4 drawn from the phone-test descriptions (real frames expired after 30 min) + 2 real photos.
+| | 0.8B | 2B |
+|---|---|---|
+| key items named (score /7) | 4.05 | 5.10 |
+| sofa / curtains / window (drawn) | 1/5 ("colourful squares") | 1/5 |
+| TV above book shelves | 2/4 | 4/4 |
+| wooden shelves, vase, plant | 3/5 | 2/5 |
+| "is there a plant?" | yes | yes |
+| 30 books | "10" (now + "may not be exact") | "about 20" |
+| real photo barn / orca | 4/4, 3/4 | 4/4, 4/4 |
+| model wrote JSON | 0 | 0 |
+| vision time median / max | 18.2 s / 20.0 s | 41.9 s / 53.9 s |
+| peak RAM | 1.45 GB | 2.78 GB |
+Decision: **0.8B stays** - 2B's time alone exceeds the 40-s offline budget (+ ~6 s local ASR); RAM is tight
+(~1.2 GB free). Before this round the phone got one-object answers and raw JSON: cause was the JSON format +
+110-token cap (confirmed from the Q&A record), not only the model size.
+
+### Speech checks
+| recording | energy check | Silero voice check | result |
+|---|---|---|---|
+| 10 TTS questions, clean / -20 dB / with noise | pass | 0.7-4.1 s speech | accepted |
+| silence, room noise, 120 Hz hum, synthetic melody | - | 0 ms | rejected |
+| loud tone bursts with pauses (end-to-end `/ask`) | **pass** (940 ms, -13 dBFS) | 0 ms | 422, logged |
+Silero runs in the sidecar: 10-40 ms per recording (91 ms incl. HTTP + decoding).
+
+## 22. After the APK #6 phone test (2026-11-28 night) - targeted measurements only
+
+Started from the real diagnostics and Q&A records of the test (no new benchmark campaign, no download).
+
+**Finite vs streamed answer audio** (`bench_finite_audio.py`, log `bench_finite_audio.log`; Azure Rami, Piper;
+Fola not used - daily quota exhausted). "live" = a live stream could start; "done" = complete audio exists.
+
+| Provider | Answer | Audio | Live ready | Done | Policy (wait <= 2 s for finished audio) |
+|---|---|---|---|---|---|
+| Azure | the 879fed answer (ar-LB, 79 chars) | 8.68 s | 2.4 s | 3.6 s | finite, +1.1 s |
+| Azure | 162 chars (en) | 9.3 s | 1.1 s | 2.3 s | finite, +1.2 s |
+| Azure | 476 chars (en reading) | 26.3 s | 1.0 s | 3.8 s | live after +2.0 s |
+| Piper | all three | 7-25 s | = done | 1.9-3.3 s | always finite (+0) |
+
+Every stuck answer of the test was a live stream; no finite one got stuck.
+
+**Silero on peak-normalised audio** (`test_voice_normalised.py`, sidecar Python): silence -62/-48 dBFS, fan hum,
+tone bursts, clicks, brown noise -> 0 ms of speech each; 9 real questions (en/fr/ar-LB) at -42 and -48 dBFS
+peak -> all found, spans at the right place. 27/27.
+
+**Offline OCR (Windows.Media.Ocr, built into Windows, en-US + ar-SA):** clean printed page photo 1700x2200 ->
+48/48 words, paragraphs kept, 4-5 s (two passes for the agreement check). The APK #6 page as seen in the live
+video (352x640) -> ~50% wrong words; the quality gate rejects it in ~3 s. Autocontrast preprocessing removed
+(measured: 16 -> 9 words read on a white page).
+
+**Offline answers (Qwen 0.8B, existing model):** two photos with people, new rules: person mentioned first 4/4
+(6.0-9.3 s), English answers to the Arabic request 2/2. Local ASR on a 3-s question: 3.0 s alone, 4.9 s with a
+background analysis running, 3.5 s when it is pre-empted (the 14-23 s seen on the phone are not explained by
+this; step timings are now logged).
+
+## 23. After the APK #7 phone test (2026-11-28 late night) - targeted measurements only
+
+No new model, no new voice, no benchmark campaign. Each number below answers one question raised by the
+APK #7 records.
+
+**Where the online time went (33 Q&A records 18:54-19:26, Gemini fast path):** backend total 3.3-5.5 s
+(Gemini 3.0-4.9 s), first audio 0.3-1.5 s after the answer, the rest phone + network + playback start.
+Hidden delay NOT in those numbers: 17 of 34 hands-free recordings ran to the 15-s limit (kitchen floor
+-32..-38 dB, phone threshold capped at -30 dB), although Silero found the question seconds earlier.
+VAD harness (kitchen readings): question sent ~1.5 s after it ends (was 15 s).
+
+**Local ASR, temperature fallback** (`bench_asr_fallback.py`, log `bench_asr_fallback.log`; sidecar Python,
+faster-whisper base, the app's own test recordings with other voices mixed in):
+
+| Recording | Detected | Old decode (fallback 0.0..1.0) | New `recognise()` (incl. detection) |
+|---|---|---|---|
+| English question + voices | en 0.97 | 1.6 s, correct | 3.5 s, correct |
+| French-accented English + voices | **fr 0.76** | **13.6 s, French nonsense** | **5.3 s, correct English** (English decode more confident) |
+| Lebanese question + voices | ar 0.96 | 2.0 s, correct | 3.5 s, correct |
+| English, clean | en 1.00 | 1.7 s | 3.3 s |
+
+(The "new" column includes language detection, ~1.7 s, which the old column does not.)
+
+**Piper first sound on a long text** (First Snow page, 5 paragraphs, 54 s of audio): one synthesis call
+8.4 s to the first sound (12.5 s on the phone test, CPU shared) -> sentence groups 1.3 s, total unchanged (7.9 s).
+
+**Offline Photo Mode end-to-end** (`e2e_photo_offline.py`, log `e2e_photo_offline.log`; real local services,
+cloud declared offline in-process): local transcription 4-5 s; local description (en) 14 s, (fr) 11 s in French;
+Windows OCR reading 3.8 s; Piper voice ready 1.1 s; a reading request on a picture without text -> honest
+"couldn't read this photo" in 3 s.
+
+**Offline answer check:** the real 19:07 answer (the system prompt) and a partial copy are rejected; all 7 real
+correct offline answers of the APK #7 test are kept (`test_local_answer.py`).
+
+**Playback (APK #7 diagnostics):** 26 answers ended by themselves (`didJustFinish` 20, `past_end` 6), 4 stopped
+by the user, 0 stuck. From the phone's own events; not yet confirmed by the user as reliable.
+
+## 24. After the APK #8 audit (2026-11-28 late) - real-environment checks
+
+- Running backend vs code: start_all.ps1 compares `/health` build over the LAN (192.168.0.105) with the disk hash.
+- Live integration over the LAN with REAL APK #8 frames (`integration_live.py`, log): current view 4.0 s; "what was in
+  front of me a moment ago" 3.1 s, all memory frames from the earlier scene, 35 % word overlap with the current answer.
+- Voice rules on all 52 accepted recordings of APK #7/#8: unasked rejected 4/5, real rejected 0/47.
+- Windows OCR sideways page (1280 px upload): upright 6.1 s; 90/270 deg not read before, read in 22.0 / 17.8 s now.
+- Real same-place signal on 116 real frames: same hand-held view colour 0.81-0.94 (fingerprint 12-32 bits apart);
+  clear changes 0.50-0.56.
+- APK #9 memory replay on REAL frames (23:41:18): before the fix 18 index scenes back to 17 min (one "looked at
+  717 s"); after: 4 scenes of the current visit, "before" = the fridge 50 s ago. Live LAN integration 4/4 (3.3 s).
+
+## 25. Real offline test with the internet genuinely blocked (2026-11-29, final)
+
+`offline_test.ps1` (Administrator): Windows Firewall blocks INTERNET traffic of the process that really owns port 8000
+(`C:\Python313\python.exe`; the venv python.exe is only a launcher - the first run blocked the launcher and the backend
+stayed online), LAN allowed, rule always removed. Requests from the LAN address like the phone. **4/4 passed:**
+
+| Step | Result |
+|---|---|
+| Photo Mode speech recognition | laptop faster-whisper (`source=local`), 3.4 s |
+| Photo Mode question about a photo | local Qwen 0.8B (`model=local`), 15.2 s |
+| Answer voice | Piper (offline voice) confirmed |
+| Sideways printed page | Windows OCR read it, 15.8 s |
+
+## 26. Final round (2026-11-29 00:40-00:50) - root causes from the real data
+
+- **Frame analysis delay (dashboard 500 s):** 12 min of Live stored 191 frames (one per 3.8 s: a hand-held camera is
+  "a new view" almost constantly); cloud background budget used up after 68 descriptions; the local Qwen 0.8B needs
+  ~27 s per frame (7x slower than frames arrive) -> descriptions arrive after the session (median lag 383 s, max
+  1442 s, 68 still pending). Memory ANSWERS are not affected (stored images are sent to Gemini directly); captions
+  and search are. Accepted hardware limitation (not changed: it would alter the working memory-scene logic).
+- **Warning cut an answer (never resumed):** the phone stops an answer for a warning. Backend fix (no APK): while
+  the phone's answer audio plays (from its first bytes for its duration + 1 s, max 30 s), `/memory/alerts` returns
+  no warning; the live re-check still applies afterwards. Real LAN integration (`integration_warning_hold.py`):
+  3/3 - held during 4.8 s of audio (8 polls), delivered again afterwards (43 polls). Memory integration
+  (`integration_live.py`) unchanged 4/4.
+- **Dashboard port 5173 "conflict":** a dashboard started earlier by `start_all.ps1` was still serving 5173; a manual
+  `npm run dev` then moved to 5174. Not a defect: start only with `start_all.ps1` (it stops the old one).
+Final backend build: **e1839d21f8** (verified over the LAN by start_all.ps1). APK #9 unchanged.
+
+## 27. Final root-cause round (2026-11-29 01:00-01:25) - evidence, fixes, limits
+
+| Problem | Evidence | Root cause | Correction / status |
+|---|---|---|---|
+| "A moment ago" = table with dishes (01:06:54), earlier 23:26:34 | Q&A record + replay of `fast_memory` on the real frames still in the database (not copied; deleted by retention) | (1) the index sent with the images listed **35 "scenes"** (hand-held fragments, turning frames, most "not analysed"); Gemini answered from S24, an EMPTY line whose image it never saw, and filled it from the conversation; (2) the current-place chain was **transitive**: a half-turned frame linked the fridge into the current place | index = only evidence Gemini can see or read (current place = 1 line; past scenes with an image or a description, in time order; attached ones marked "= MEMORY n"); current place anchored to the current view only. Real replay 01:06:54: 8 index lines, MEMORY 1 = the fridge (57 s). A label-to-frame mapping bug introduced by the renumbering was caught by the real integration test and fixed |
+| Memory, end to end | `integration_live.py` against the running backend over the LAN (WebRTC camera like the phone, real Gemini, evidence frames classified by IMAGE) | - | **4/4**, EVERY unique evidence frame resolved and classified by image (unresolved = fail); unit 15/15, history copy 5/5. Not yet phone-verified |
+| Closed door, no warning (00:59-01:05) | diagnostics + quota file | 00:59-01:02 laptop offline -> obstacle checks are cloud-only ("offline", skipped); 01:02:34 ONE check ran and reported no hazard; 01:02:44-01:05 every other check was skipped or failed: cloud budget used up by the day's background memory analysis (244 + 279 calls), Groq rate-limited. Why the 01:02:34 check saw no hazard (camera on the door then or not) cannot be established: that frame has expired | not changed. Demo condition: fresh quota day (resets 09:00 local). Warning hold during answers: `integration_warning_hold.py` 3/3 (laptop timing; the Android player's real end is not observed by the laptop) |
+| Dashboard "connection error" on 5173 | `Get-NetTCPConnection`: Vite listened on IPv6 `::1` only | 127.0.0.1:5173 / LAN refused | `start_all.ps1`: `--host 127.0.0.1 --port 5173 --strictPort` (laptop only: the dashboard is not needed on the LAN; frame images stay laptop-only anyway), stops old 5173/5174, checks HTTP 200: localhost and 127.0.0.1 200, LAN refused |
+| Offline Arabic recognition | records: "شو في قدامي؟" recognised (ar); a Lebanese counting question came back as English text with `reason: detected` (the model's own language decision, not the English second look) | faster-whisper **base** on Lebanese dialect (code-switching, short audio, repeated words) - a model limitation of the installed size | not changed; a larger Whisper size would need a download (your approval) |
+| Live offline reading | record 00:59:41: reading request routed to Windows OCR, honest "use Photo Mode" | live WebRTC frames ~352x640 are too small for OCR (measured APK #6); Photo Mode (full photo) works offline (4/4) | limitation; behaviour honest |
+| Offline Qwen inventions (people, microphone) | records: fresh current frame, 768 px | Qwen 0.8B limitation; HYPOTHESIS (unconfirmed): the rule "FIRST every person" may bias it toward people | answers labelled "small offline model (may be wrong)"; not changed |
+| Analysis backlog (383-1442 s) | 191 frames / 12 min, local 27 s per frame, cloud budget used up | more frames stored than this laptop can describe | not changed (would alter memory scenes); memory answers use the images directly |
+
+## 28. Warning fixes D1 + D3 (2026-11-29 evening, backend c5bb03cd17)
+
+Diagnostics APK #7-#9: 179 warning decisions = 48 created, 59 dropped "camera moved", 56 dropped "stale frame",
+10 repeats, 6 not obstacles (163 in-path obstacle decisions, 115 dropped by the two gates).
+- D1 `hazards.still_visible`: fingerprint <= 14 bits OR colour similarity >= 0.90 (hazard frame vs live view),
+  at creation and at the per-poll re-check. 120 pairs of REAL stored frames: same hand-held view kept 16/26
+  (fingerprint alone 6/26), different views kept 0/94 (0.80 would have kept 26 - not used).
+- D3 `quota.background_allowed`: memory analysis leaves 1 per-minute background slot for obstacle checks; provider
+  total and question reserve unchanged. `test_warning_fixes.py` 10/10; warning delivery 11/11, warnings 17/17,
+  quota 17/17, memory 14/14, memory scenes 15/15; warning-hold LAN integration 3/3. Not phone-verified.

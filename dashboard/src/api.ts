@@ -62,6 +62,7 @@ export type DeviceStatus = {
   frames_received: number;
   viewers: number;
   last_frame_age_s: number | null;
+  rotation?: number;
 };
 
 export type StreamStatus = DeviceStatus & { devices: DeviceStatus[] };
@@ -84,6 +85,8 @@ export type MemoryFrame = {
   hazards: string[];
   score?: number | null;
   match?: string;
+  analysis_source?: string | null;
+  analysis_lag_s?: number | null;
 };
 
 export type QaRow = {
@@ -102,12 +105,19 @@ export type QaRow = {
 
 export type Evidence = { id: string; label: string; image_url: string; text: string; age_s: number };
 
-export function parseUsed(row: QaRow): { evidence: Evidence[]; model: string | null; current: boolean } {
+export type LatencySplit = { tts_provider: string; tts_attempts: { provider: string; outcome: string; s: number }[];
+  tts_first_audio_s: number | null; phone_and_network_s: number };
+
+export function parseUsed(row: QaRow): { evidence: Evidence[]; model: string | null; current: boolean; fallbackReasons: string[];
+  latency: LatencySplit | null } {
   try {
-    const parsed = JSON.parse(row.frames_used ?? '{}') as { evidence?: Evidence[]; model?: string; current?: boolean };
-    return { evidence: parsed.evidence ?? [], model: parsed.model ?? null, current: Boolean(parsed.current) };
+    const parsed = JSON.parse(row.frames_used ?? '{}') as {
+      evidence?: Evidence[]; model?: string; current?: boolean; timings?: { fallback_reasons?: string[] };
+      latency?: LatencySplit };
+    return { evidence: parsed.evidence ?? [], model: parsed.model ?? null, current: Boolean(parsed.current),
+      fallbackReasons: parsed.timings?.fallback_reasons ?? [], latency: parsed.latency ?? null };
   } catch {
-    return { evidence: [], model: null, current: false };
+    return { evidence: [], model: null, current: false, fallbackReasons: [], latency: null };
   }
 }
 
@@ -131,10 +141,14 @@ export type MemoryStats = {
 };
 
 export type Warning = { id: string; at: number; device: string; hazard: string; position: string | null;
-  certain: boolean | null; message_en: string; active: boolean };
+  certain: boolean | null; message_en: string; active: boolean;
+  // lifecycle: detected (seconds after capture) -> generated -> delivered -> displayed -> spoken
+  detected_after_s?: number | null; delivered_after_s?: number | null; displayed_after_s?: number | null;
+  spoken_after_s?: number | null; outcome?: string; reason?: string };
 
 export type TtsQuota = { next_answer_provider: string | null;
-  providers: Record<string, { configured?: boolean; available?: boolean; resets_in_s?: number }> };
+  providers: Record<string, { configured?: boolean; available?: boolean; resets_in_s?: number }>;
+  outcomes?: Record<string, Record<string, number>> };
 
 export type NetworkInfo = { addresses: { address: string; url: string; kind: string; recommended: boolean }[];
   access_code_required: boolean };

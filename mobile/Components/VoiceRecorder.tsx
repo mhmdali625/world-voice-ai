@@ -29,6 +29,7 @@ import {
 } from 'expo-speech-recognition';
 
 import { transcribeAudioDetailed } from '../Services/speechService';
+import { diag } from '../Services/diagnostics';
 
 import { BackendError } from '../Services/config';
 
@@ -463,6 +464,11 @@ export default function VoiceRecorder({
       // to Whisper Large V3 through Groq.
       const result =
         await transcribeAudioDetailed(temporaryAudioUri);
+      diag('photo', 'transcribed', {
+        asr: result.source,
+        s: +result.roundTripSeconds.toFixed(1),
+        chars: result.transcript.length,
+      });
 
       const recognizedQuestion = result.transcript;
 
@@ -495,6 +501,10 @@ export default function VoiceRecorder({
         'Whisper transcription error:',
         error
       );
+      diag('photo', 'transcribe_failed', {
+        status: error instanceof BackendError ? error.status : null,
+        message: error instanceof Error ? error.message.slice(0, 100) : String(error).slice(0, 100),
+      });
 
       setRecognitionError(
         error instanceof Error

@@ -16,11 +16,13 @@ prompt would use most of the per-minute token budget on its own).
 
 import asyncio
 import base64
+import io
 import json
 import re
 import time
 
 import httpx
+from PIL import Image
 
 import config
 from quota import budget
@@ -47,6 +49,10 @@ say you see no obstacle but the camera cannot guarantee the path is clear. NEVER
 If unsure or the images do not show it, say you are not sure. Never guess.
 Never identify people (no face recognition): only say a person is present and where.
 If the question is unintelligible, ask the user to repeat it.
+READING ("read", "what is written", "اقرا", "شو مكتوب", "lis"): the answer IS the visible text, copied
+exactly in reading order and original script - no translation, summary, correction or completion; never
+identify a known text (Qur'an, prayer, table) from memory, name a title only if it is written; read
+tables row by row as written; say which parts are unreadable; if most is unreadable, ask to move closer.
 
 Reply ONLY with JSON:
 {"spoken_language": "en|fr|ar|ar-LB", "used": ["CURRENT" or "MEMORY 1" ...],
@@ -74,11 +80,9 @@ def _retry_seconds(text: str) -> float:
     return (int(m.group(1) or 0) * 60 + float(m.group(2))) if m else 60.0
 
 
-async def answer(question: str, language_hint: str | None, current: bytes | None,
-                 memory_image: tuple[str, bytes] | None, memory_text: str, context: str) -> dict:
-    """Returns the parsed JSON answer. Raises GroqUnavailable (quota, outage, bad reply)."""
-    if not usable():
-        raise GroqUnavailable("Groq not configured or its daily quota is used up")
+def build_answer_body(question: str, language_hint: str | None, current: bytes | None,
+                      memory_image: tuple[str, bytes] | None, memory_text: str, context: str) -> dict:
+    """The request for one question (built separately so a plan can be priced before sending)."""
     content: list[dict] = [{"type": "text", "text": (
         (f"[Speech recognition heard the language: {language_hint}]\n" if language_hint else "")
         + f"Question: {question}")}]
@@ -96,10 +100,21 @@ async def answer(question: str, language_hint: str | None, current: bytes | None
         content.append({"type": "text", "text": memory_text})
     if context:
         content.append({"type": "text", "text": context})
-    body = {"model": MODEL, "temperature": 0.2, "max_completion_tokens": 400,
+    return {"model": MODEL, "temperature": 0.2, "max_completion_tokens": 400,
             "response_format": {"type": "json_object"},
             "messages": [{"role": "system", "content": COMPACT_RULES}, {"role": "user", "content": content}]}
-    return await _send(body, kind="user")
+
+
+async def answer(question: str, language_hint: str | None, current: bytes | None,
+                 memory_image: tuple[str, bytes] | None, memory_text: str, context: str,
+                 max_wait: float | None = None, body: dict | None = None) -> dict:
+    """Returns the parsed JSON answer. Raises GroqUnavailable (quota, outage, bad reply).
+    `max_wait`: longest acceptable wait for the per-minute token budget (default MAX_TOKEN_WAIT_S)."""
+    if not usable():
+        raise GroqUnavailable("Groq not configured or its daily quota is used up")
+    if body is None:
+        body = build_answer_body(question, language_hint, current, memory_image, memory_text, context)
+    return await _send(body, kind="user", max_wait=MAX_TOKEN_WAIT_S if max_wait is None else max_wait)
 
 
 MAX_TOKEN_WAIT_S = 15.0         # the per-minute token limit frees up within a minute: wait once
@@ -133,19 +148,52 @@ def _wait_for_tokens(needed: int) -> float:
     return 60.0
 
 
+# Image tokens grow with the resolution (vision models count ~28x28-pixel patches), so a
+# collage of 1 remembered frame costs far less than one of 3. Calibrated continuously from
+# the prompt_tokens Groq reports (starts conservative).
+_calibration = 1.25
+
+
+def _image_tokens(uri: str) -> int:
+    try:
+        raw = base64.b64decode(uri.split(",", 1)[1])
+        with Image.open(io.BytesIO(raw)) as im:
+            w, h = im.size
+        return -(-w // 28) * -(-h // 28) + 20
+    except Exception:  # noqa: BLE001 - unknown image: old flat estimate
+        return 1850
+
+
+def _raw_estimate(body: dict) -> int:
+    parts = [c for m in body["messages"]
+             for c in (m["content"] if isinstance(m["content"], list) else [{"type": "text", "text": m["content"]}])]
+    images = sum(_image_tokens(c["image_url"]["url"]) for c in parts if c.get("type") == "image_url")
+    text = sum(len(c.get("text", "")) for c in parts if c.get("type") == "text")
+    return images + text // 3 + 200
+
+
 def _estimate(body: dict) -> int:
-    images = sum(1 for m in body["messages"] for c in (m["content"] if isinstance(m["content"], list) else [])
-                 if c.get("type") == "image_url")
-    text = sum(len(c.get("text", "")) for m in body["messages"]
-               for c in (m["content"] if isinstance(m["content"], list) else [{"text": m["content"]}]))
-    return images * 1850 + text // 3 + 200
+    return int(_raw_estimate(body) * _calibration)
 
 
-async def _send(body: dict, kind: str) -> dict:
+def estimate_wait(body: dict) -> tuple[int, float]:
+    """(tokens this request needs, seconds until they fit in the per-minute budget)."""
+    needed = _estimate(body)
+    return needed, _wait_for_tokens(needed)
+
+
+def _calibrate(body: dict, actual: int) -> None:
+    global _calibration
+    raw = _raw_estimate(body)
+    if raw > 0 and actual > 0:
+        _calibration = min(1.6, max(0.8, 0.7 * _calibration + 0.3 * actual / raw))
+
+
+async def _send(body: dict, kind: str, max_wait: float = MAX_TOKEN_WAIT_S) -> dict:
     needed = _estimate(body)
     wait = _wait_for_tokens(needed)
     if wait > 0:
-        if kind != "user" or wait > MAX_TOKEN_WAIT_S:
+        if kind != "user" or wait > max_wait:
             raise GroqUnavailable(f"token budget: {wait:.0f} s until {needed} tokens fit")
         print(f"[GROQ] waiting {wait:.1f} s for the per-minute token budget", flush=True)
         await asyncio.sleep(wait)
@@ -159,7 +207,7 @@ async def _send(body: dict, kind: str) -> dict:
             raise GroqUnavailable(f"network: {type(error).__name__}") from error
         if r.status_code == 429 and "tokens per minute" in r.text.lower() and attempt == 0 and kind == "user":
             wait = _retry_seconds(r.text)
-            if wait <= MAX_TOKEN_WAIT_S:
+            if wait <= max_wait:
                 print(f"[GROQ] token limit: waiting {wait:.1f} s and retrying once", flush=True)
                 await asyncio.sleep(wait + 0.2)
                 continue
@@ -172,7 +220,9 @@ async def _send(body: dict, kind: str) -> dict:
     if r.status_code != 200:
         raise GroqUnavailable(f"HTTP {r.status_code}: {r.text[:120]}")
     try:
-        _token_log.append((time.time(), int(r.json().get("usage", {}).get("prompt_tokens", needed))))
+        used = int(r.json().get("usage", {}).get("prompt_tokens", needed))
+        _token_log.append((time.time(), used))
+        _calibrate(body, used)
         raw = r.json()["choices"][0]["message"]["content"]
         data = json.loads(re.search(r"\{.*\}", raw, re.S).group(0))
     except Exception as error:  # noqa: BLE001

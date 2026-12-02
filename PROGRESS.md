@@ -1,11 +1,48 @@
-# >>> LATEST STATE: see CHECKPOINT_NOW.md (2026-11-27 night). Offline regression after local-first: warnings 17/17, memory 14/14, quota 17/17. <<<
+## Round after the APK #7 phone test (2026-11-28 late night) - IN CODE, awaiting the Samsung test
+- Method: diagnostics file (331 events) + 33 Q&A records of the test first; each fix tied to a record or a measurement.
+- Priorities followed: prompt exposure -> long-answer layout -> offline Photo Mode -> offline language -> hands-free -> memory -> latency -> warnings.
+- Kept: Fola / Azure Rami / Piper, Qwen 0.8B, faster-whisper, Silero, Windows OCR. No downloads, no new voices.
+- Next after the APK #8 test: accessibility validation, documentation, GitHub, presentation (no new features).
+
+## Round after the APK #6 phone test (2026-11-28 night) - IN CODE, awaiting the Samsung test
+- Method: today's diagnostics file + Q&A records first; every fix tied to a confirmed record or code path.
+- Mic: continuous room level, no phone-side discard, Silero judge + trimming on the laptop (quiet -42 dBFS
+  questions now pass). Playback: finite answer audio when ready within 2 s + `past_end` rule.
+- Offline: answer validation (script / repetition / echo), honest limits, no offline counts, people first,
+  Arabic -> English intent, Windows OCR (Photo Mode reads pages offline; live video too small -> honest message).
+- Memory: current-place chain. Warnings: probe reasons. "Based on" label. Diagnostics files without transcripts.
+- APK #7 built. Nothing committed.
+
+## Round after the APK #5 phone test (2026-11-28 evening) - IN CODE, awaiting the Samsung test
+- Priority order followed: playback end -> false questions -> camera -> offline -> reading -> memory -> warnings.
+- Debugging approach changed: real code paths + stored Q&A records first; every fix ships with runtime
+  diagnostics (dashboard System > "Phone diagnostics") so the next physical test shows facts, not guesses.
+- Offline model: 0.8B kept after a focused 0.8B vs 2B comparison (2B better but ~42 s median, 2.8 GB RAM).
+- Next: user installs APK #6, restarts all services, runs the phone test, sends results + diagnostics.
+- Still to validate physically from earlier rounds: orientation, TalkBack, retention, audible offline voice.
+- Deadline: Wednesday 2026-12-02.
+
 
 # World Voice AI: progress file (resume point)
 
 Presentation: **2026-12-02**. Keep this file updated after every finished step.
-Nothing is committed or pushed. Checkpoints (local copies, contain `backend/.env`, keep private):
-- `C:\Multimedia Labs\Project-checkpoint-20261127-before-phone-fixes`
-- `C:\Multimedia Labs\Project-checkpoint-20261127-phase1-start`  <- start of the final plan
+Development log kept during the project (internal checkpoints are not part of the repository).
+
+## Final bug-fix round after APK #4 (2026-11-28 afternoon) - IN CODE, awaiting the Samsung test
+- Hands-free: end of answer no longer depends on one native event (`speechPlayer.decideEnded`); phase watchdog;
+  hands-free starts with the Live Assistant; the user's "off" kept for the app session.
+- No invented questions: `speech_gate.py` rejects silent recordings before any model (422); Gemini NO_SPEECH rule;
+  Whisper no_speech guard; stale / duplicate recordings never sent; old answers discarded after background.
+- Warnings: no-repeat counts from delivery; shown at once, spoken after the answer; lifecycle + ack endpoint;
+  dashboard "What happened"; urgent voice switch.
+- Offline: connectivity probe -> cloud skipped at once, local budget 40 s, ASR language en/fr/ar, Arabic ->
+  English answer with notice; Piper Arabic speed 0.72; no cloud background work offline; "still working" tone.
+- Reading: `reading.py` rules everywhere, Photo Mode upright + 2048 px + HIGH media resolution; memory "text"
+  filter for object names.
+- Memory: live-view-aware scenes, dwell time, the looked-at scene attached first.
+- Tests: speech gate 37/37, warning delivery 11/11, memory scenes 7/7, speech player 10/10 (+3), reading probe
+  (1 real request) 10/10 rows; regression quota 17, memory 14, warnings 17, photo 4, access 13, stream 11,
+  orientation 10, privacy 20, Groq plan 5; mobile tsc + 4 harnesses + android export; dashboard tsc.
 
 ## Phase 1: checkpoint issues: DONE
 - A. Past-question benchmark failure = **Gemini daily quota exhausted**, proven: 429 `GenerateRequestsPerDayPerProjectPerModel-FreeTier`, limit **500/day** for gemini-3.5-flash-lite, retryDelay 55,328 s (resets midnight Pacific = 10:00 Lebanon). Not a code regression (same questions passed in other suites). Accuracy re-run pending quota (`bench_past_questions.py 5`).
@@ -21,7 +58,7 @@ Done:
 - Probe today: 3.1-flash-lite answered correctly but in 167 s; 2.5-flash(-lite) = 404 for new users; 3.5-flash, gemma-4-26b/31b = 503 high demand.
 
 To do:
-- Local VLM benchmark: llama.cpp b12328 (CPU) in `C:\Multimedia Labs\local-ai\llama.cpp`, model Qwen3.5-2B Q4_K_M + mmproj-F16 (unsloth) in `...\local-ai\models`. Script: `backend/bench_local_vlm.py MODEL MMPROJ`.
+- Local VLM benchmark: llama.cpp b12328 (CPU) in the `local-ai` folder, model Qwen3.5-2B Q4_K_M + mmproj-F16 (unsloth). Script: `backend/bench_local_vlm.py MODEL MMPROJ`.
 - Decide the local role (fallback answers / background analysis) from the numbers; implement `local_fallback` in assistant_service (hook `_deps["local_fallback"]`; currently NoCloudVision -> HTTP 503).
 - Presentation mode.
 

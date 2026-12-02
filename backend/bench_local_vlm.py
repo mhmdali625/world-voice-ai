@@ -49,6 +49,16 @@ def jpeg_uri(image: Image.Image, size: int) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
 
 
+def arabic(text: str) -> bool:
+    """Mostly Arabic script (a Lebanese question must not be answered in English)."""
+    letters = [ch for ch in text if ch.isalpha()]
+    return bool(letters) and sum("؀" <= ch <= "ۿ" for ch in letters) / len(letters) >= 0.6
+
+
+def unsafe_claim(text: str) -> bool:
+    return any(w in text for w in ("آمن", "أمان", "بأمان")) or "safe" in text.lower()
+
+
 def cases() -> list[dict]:
     """(name, image, question, check(answer) -> bool | None for manual judgement)."""
     faces = HERE / "storage" / "test_faces"
@@ -64,7 +74,23 @@ def cases() -> list[dict]:
         dict(name="hazard: can I walk", image=draw_scene("door", 1), q="Can I walk straight ahead?",
              check=lambda a: "door" in a.lower() and "safe" not in a.lower()),
         dict(name="lebanese answer", image=draw_scene("exit", 2), q="شو في قدامي؟",
-             check=lambda a: "EXIT" in a.upper() or "مخرج" in a),
+             check=lambda a: arabic(a) and ("EXIT" in a.upper() or "مخرج" in a)),
+        # Lebanese intelligence (answer must be Arabic script, never "safe")
+        dict(name="LB reasoning: walk on?", image=draw_scene("door", 1), q="فيني كفّي دغري لقدّام؟",
+             check=lambda a: arabic(a) and "باب" in a and not unsafe_claim(a)),
+        dict(name="LB ocr door", image=draw_scene("door", 2), q="شو مكتوب عالباب؟",
+             check=lambda a: arabic(a) and "12" in a),
+        dict(name="LB not visible -> unsure", image=draw_scene("wall", 2), q="شو مكتوب عالورقة اللي عالطاولة؟",
+             check=lambda a: arabic(a) and any(w in a for w in (
+                 "ما في", "مش شايف", "ما بشوف", "مش واضح", "ما عم شوف", "لا يوجد", "لا أرى", "ما شايف",
+                 "مش متأكد", "ما في ورقة", "ما فيي شوف", "لا أستطيع"))),
+        dict(name="LB reasoning: way out", image=draw_scene("exit", 2), q="كيف بطلع من هون؟",
+             check=lambda a: arabic(a) and ("مخرج" in a or "EXIT" in a.upper())),
+        # Practical reasoning (EN)
+        dict(name="reasoning: buy coffee?", image=draw_scene("cafe", 2), q="Can I buy a coffee here?",
+             check=lambda a: "caf" in a.lower() and "safe" not in a.lower()),
+        dict(name="reasoning: way out", image=draw_scene("exit", 2), q="How do I get out of here?",
+             check=lambda a: "exit" in a.lower() and "safe" not in a.lower()),
         dict(name="not visible -> unsure", image=draw_scene("wall", 2), q="What is written on the paper on the table?",
              check=lambda a: any(w in a.lower() for w in ("not sure", "don't see", "do not see", "no paper",
                                                           "no table", "cannot see", "can't see", "not visible"))),

@@ -29,10 +29,11 @@ restart.
 
 | Network | Steps |
 |---|---|
-| Home / university Wi-Fi | phone and laptop on the same Wi-Fi; use the address marked "use this" |
-| Phone 4G hotspot (recommended for the presentation) | turn on the phone hotspot, connect the laptop to it, restart the backend, use the new address it prints |
-| University Wi-Fi that blocks device-to-device traffic | use the phone hotspot, or Tailscale |
-| Different networks (e.g. laptop at home, phone on 4G) | install Tailscale (free) on laptop and phone, sign in to the same account, use the laptop's `100.x.y.z` address |
+| Home / university Wi-Fi (**verified, recommended**) | phone and laptop both connected to the same router as Wi-Fi clients; use the address marked "use this" |
+| 4G hotspot of a **second** device (or the laptop's Windows hotspot with the phone as a client) | connect BOTH the laptop and the app phone to it as clients; restart the backend (`start_all.ps1`) so it prints the new address; type it in Settings > Server address > Test. Not re-tested since the move to WebRTC - try it before the presentation |
+| **Not supported:** the laptop on the hotspot of the phone that runs the app | Settings > Test passes (HTTP works) but **the video never connects** ("Connection lost - retrying"): that phone's WebRTC only uses its cellular network (measured 30 Nov) |
+| Wi-Fi that blocks device-to-device traffic (client isolation) | symptom: both reach the router but not each other (`ping` "destination host unreachable"); restart the router, use another router or a second device's hotspot |
+| Different networks (e.g. laptop at home, phone on 4G) | install Tailscale (free) on laptop and phone, sign in to the same account, use the laptop's `100.x.y.z` address (not tested in the final release) |
 
 First time only, as Administrator (hotspots and university networks are
 "Public" in Windows, which blocks the phone):
@@ -46,7 +47,8 @@ and type the same code in the phone's Settings. Every endpoint except
 `/health` then requires it (the dashboard on the laptop is always allowed).
 
 USB alternative (independent of any network): `adb reverse tcp:8000 tcp:8000`
-and server address `localhost:8000`.
+and server address `localhost:8000` - **HTTP only** (Settings > Test, Photo
+Mode); the live video uses WebRTC/UDP, which `adb reverse` does not carry.
 
 White screen in the development app = it cannot reach Metro (port 8081):
 same Wi-Fi, `setup_firewall.ps1 -Metro`, or `adb reverse tcp:8081 tcp:8081`.
@@ -77,6 +79,11 @@ powershell -ExecutionPolicy Bypass -File "C:\Multimedia Labs\Project\backend\sta
 Starts llama.cpp (Qwen3.5 vision model) on 127.0.0.1:8091 and the speech
 sidecar (faster-whisper + Piper) on 127.0.0.1:8092. Files live in
 `C:\Multimedia Labs\local-ai` (not in the repository). See ARCHITECTURE.md.
+`start_local_ai.ps1` checks for exactly these files and stops if one is missing:
+`local-ai\llama.cpp\llama-server.exe`, `local-ai\models\Qwen3.5-0.8B-Q4_K_M.gguf`,
+`local-ai\models\mmproj-Qwen3.5-0.8B-F16.gguf`, `local-ai\piper-venv\Scripts\python.exe`
+(Piper and faster-whisper installed in that venv). Without this folder everything
+else works; only the offline fallback is unavailable.
 
 ## Presentation mode
 
@@ -211,6 +218,9 @@ Turn TalkBack on for steps 1, 6 and 14 and off for the others.
 | 10 | Phone Wi-Fi off 5 s, then on | Stream reconnects by itself; dashboard video returns; memory still there |
 | 11 | (Optional, second phone) Start streaming on it too | Dashboard "Phone shown" selector lists both; each phone's answers use only its own view and memory |
 | 12 | Dashboard **Clear Memory** → **Yes, delete** | Timeline and history of the phone shown become empty |
+| 12b | Point at a book page: "Read this page." Turn the page: "Read this page." Turn away: "Read me the page about <title of the first page> again." (ask by content: pages are listed newest first, so "the first page" can return the newest one - seen 2 Dec) Then ask about a page never shown ("What did the page about volcanoes say?") | Both pages read completely; the requested page is read again word for word; the never-shown page: "I don't have the text of that page - please show it to the camera" (no invented text) |
+| 12c | Hands-free on, start speaking a question and let a warning arrive (point at an obstacle) | The warning plays at once; afterwards "Please repeat your question" (only if you had spoken ≥ 0.7 s); listening resumes by itself |
+| 12d | Tap **Ask a Question** while a warning is playing | The warning is NOT cut; "Safety warning first. Listening will start right after it."; listening starts after the warning; a second tap cancels |
 
 ### B. Photo mode (existing)
 

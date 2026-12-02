@@ -1,147 +1,253 @@
 # World Voice AI
 
-An accessible visual assistant for blind and low-vision users. The phone streams
-live video to a server. The server remembers the useful moments: it keeps sharp,
-new frames, reads their text and names their objects. The user asks questions by
-voice, such as "What does the sign in front of me say?" or "شو كان مكتوب عالباب
-يلي مرقنا حدّو؟". The answer is spoken in a natural voice and is based only on
-what the camera actually saw.
+**An AI that describes the world out loud** - a hands-free visual assistant with memory for blind and visually impaired people.
 
-Course: Multimedia Database and Image Processing, 2026–2027.
+A phone streams live video to a laptop server. The server keeps the useful frames, reads their text, names their objects and
+remembers them for 30 minutes. The user asks out loud - "What is in front of me?", "What did that sign say?",
+"شو كان مكتوب عالباب يلي مرقنا حدّو؟" - and hears a short answer in a natural voice, based only on what the camera saw. Obstacles in
+the walking path are announced without being asked.
+
+> **Safety disclaimer.** World Voice AI is an assistive prototype, **not a navigation or collision-avoidance system**, and not a
+> replacement for a white cane, a guide dog or mobility training. Warnings can be late or missed. It never says that a path is
+> "safe".
+
+| Item | Details |
+|---|---|
+| Course | Multimedia Database and Image Processing - Fall 2026/2027, Université Antonine (Faculty of Engineering and Technology, Department of Computer and Communication) |
+| Team | Mohammad Ali Atriss, Adam Shames (see [Team](#team)) |
+| Final release | Android app `FINAL-F1-2026-12-01`, backend build `4331353d49` (tag `final-2026-12-01`) - [FINAL_DELIVERY_REPORT.md](FINAL_DELIVERY_REPORT.md) |
+
+## Contents
+
+[Features](#main-features) · [Architecture](#architecture) · [Technology choices](#technology-stack-and-why) ·
+[Repository](#repository-structure) · [Installation](#installation) · [Running](#running) · [Phone connection](#connecting-the-phone) ·
+[Tests](#tests-and-benchmarks) · [Usage](#usage) · [Database](#multimedia-database-and-search) · [Privacy](#privacy-and-data-retention) ·
+[Online/offline](#online-and-offline) · [Performance](#measured-performance) · [Limitations](#known-limitations) · [Team](#team) ·
+[Course requirements](#course-requirements) · [Future work](#future-improvements)
+
+## Main features
+
+- **Live video from the phone** (WebRTC), up to 4 phones, each with its own memory.
+- **Visual memory:** only sharp, new, informative frames are kept; dark or soft frames are enhanced; faces are blurred before
+  storage; text (OCR), objects, obstacles and a meaning vector are stored with the time, for 30 minutes.
+- **Hands-free questions** in English, French, Arabic and Lebanese Arabic; answers grounded in the current view and the memory;
+  "I'm not sure" when the evidence is weak.
+- **Book-page memory:** a complete page read aloud is stored with its exact text and can be read back later.
+- **Caution warnings** for obstacles in the walking path, with priority over answers.
+- **Natural voices** (Gemini TTS "Fola", Azure "Rami", Piper offline) streamed as one audio stream.
+- **Reliability on free tiers:** quota books, provider fallback (Gemini -> Groq -> other Gemini -> local model -> spoken "busy").
+- **Web dashboard:** live video, frame timeline, questions and answers, warnings, AI/quota status.
+- **Photo mode** and an offline fallback (local Qwen, faster-whisper, Piper, Windows OCR).
 
 ## Architecture
 
-Full description, technology choices, quota rules, network/security and what is sent to the
-cloud: [backend/ARCHITECTURE.md](backend/ARCHITECTURE.md).
+![System architecture](docs/images/architecture.png)
 
-```
-phone camera ─WebRTC─▶ backend ─▶ frame selection ─▶ face blur ─▶ SQLite memory (OCR, objects, time, meaning)
-phone mic (hands-free) ─▶ /ask ─▶ Gemini 3.5 Flash Lite ─▶ Groq (Whisper + Qwen 3.8 27B) ─▶ other Gemini
-                                   ─▶ local Qwen (offline) ─▶ spoken "busy" message
-answer ─▶ natural voice (Fola / Rami) ─▶ phone speaker; obstacle warnings while still in view
-dashboard (laptop) ◀─ live video, memory, Q&A, warnings, quotas, network
-```
+![Workflow: Stream, Remember, Ask, Answer](docs/images/workflow.png)
 
-## How the requirements are met
+Full description: [backend/ARCHITECTURE.md](backend/ARCHITECTURE.md). Database: [backend/DATABASE.md](backend/DATABASE.md).
 
-| Requirement (course PDF) | Implementation | Verified by |
+## Technology stack and why
+
+| Part | Technology | Why (measured or documented reason) |
 |---|---|---|
-| Stream the phone camera live to the server (WebRTC) | WebRTC phone → server (`/stream/publish`). The server is a WebRTC peer (aiortc) and relays the video to the dashboard. LAN-only ICE: connection in about 0.1 s. Automatic reconnect with backoff. Up to 4 phones at once, each with its own stream. | `test_stream.py`, `test_multi_device.py` |
-| Listen to the question, speak the answer aloud | Hands-free: the app starts the camera, streams and listens by itself (setting); speech detection ends the question after 1.2 s of silence; the answer is spoken in a natural voice (Fola, Rami backup) and listening resumes. The microphone is never open while audio plays. Manual mode kept. The phone measures the first audible word. | `voiceActivity.harness.cjs` 9/9, `test_live_latency.py`, `speechPlayer.harness.cjs` 7/7 |
-| Keep only useful frames (sharp, new, informative) | 1.5 s windows. The sharpest frame is kept only if bright enough, informative (edge density) and new (dHash, ≥10 of 64 bits), with a refresh every 20 s. Each phone has its own selector. | `test_memory.py`, `test_assistant_flow.py` (46–57 frames seen → 4 kept) |
-| Improve poor frames (bonus) | Dark frames: autocontrast + gamma. Soft frames: unsharp mask. Recorded per frame. | `test_memory.py` |
-| Read signs (OCR) and spot objects | Gemini vision, up to 4 frames per request: caption, text in its own script (Arabic, French, English), objects, hazards. Transient errors are retried. | `test_memory.py --live` (4/4 signs in 3 languages) |
-| Store frames with text, objects and time; find by time or meaning | SQLite with WAL: `frames` + FTS5 keyword index + 768-d multilingual embeddings. [Schema and benchmark](backend/DATABASE.md). | `bench_memory_db.py` (13/13), `test_memory.py` |
-| Speech to text, find the most relevant stored frames | Gemini transcribes the spoken question (`question_heard`), then selects the relevant remembered scenes (`used`: S1, MEMORY 2 …). Those frames are stored with the answer and shown on the dashboard. Typed questions use time and meaning search. | `test_assistant_flow.py`, `bench_past_questions.py` |
-| Short answer based only on what the camera saw | The current view is the newest decoded frame at the moment of the question (≤ 0.3 s old). Questions about the present use only it; past-tense questions use memory; "where is X" says when X was seen; the model never answers with another object. | `test_warnings.py` (fresh view), `test_assistant_flow.py`, `test_live_latency.py` |
-| "I'm not sure" when evidence is weak; never "safe" | Evidence rated strong / weak / none; the answer says "I'm not sure" / "Je ne suis pas sûr" / "مش متأكد"; never says "safe". | `test_assistant_flow.py` ("Where is the car?" → "I don't see a car") |
-| At least two languages | English, French, formal Arabic, Lebanese Arabic and mixed sentences, including accented speech. The language is decided from the words, never the accent (`spoken_language`). An answer in the wrong language is detected and corrected once before it's spoken. | `bench_language.py` (12/12), `test_warnings.py`, `test_assistant_flow.py` |
-| Dashboard: live status, timeline of stored frames, past Q&A, live stream | Live video, stream status (fps, resolution, viewers), phone selector, timeline (image, time, text, objects, warnings), Q&A history with the frames used, memory and quota statistics, Clear Memory. | `test_dashboard_sync.py`, `test_dashboard_browser.py` (real Edge) |
-| No face recognition; privacy of stored images | Prompts forbid identifying people (only "a person" and where). Faces are only located, never recognised: in Live Assistant frames every face (including faces in portraits) is pixelated and blurred **before** storage, and signs and objects keep their exact pixels. A frame whose faces can't be checked is not stored. Photo Mode stores only fully blurred photos. | `test_privacy.py` (27/27) |
-| Keep only what you need, delete old frames | Both stores delete after 30 minutes: memory frames (rows, files, index; plus a 600-frame cap per phone) and Photo Mode photos. Clear Memory per phone or for all. Recorded questions are deleted on the phone after use. | `bench_memory_db.py`, `test_privacy.py`, `test_dashboard_sync.py` |
-| Warnings without being asked (bonus) | Only obstacles in the walking path, with their position. A warning is spoken only while the camera still shows that scene (checked by image fingerprint), expires after 10 s, isn't repeated within 45 s, uses the user's language, says when the position is uncertain, and never says "safe". | `test_warnings.py --live` |
-| Hands-free conversation (optional) | After each answer the phone listens again by itself. The question ends after 1.2 s of silence, the microphone is never open while an answer or warning plays, and an accessible switch and the main button stop it. Manual mode is unchanged. | `voiceActivity.harness.cjs` (9/9) |
-| End-to-end speed | The phone shows and reports "first word after N s" (user stops speaking → first audio). The dashboard shows it for every answer. | `test_live_latency.py` |
-| Questions have priority over background work | The quota governor reserves Gemini capacity for questions; background analysis pauses during and after a question and after a rate-limit error. | `test_assistant_flow.py` (analysis rate limited) |
-| Reliability despite free-tier limits | Daily quota books per model, reserve for questions, exhausted/slow models skipped, Groq and local fallbacks, a spoken message instead of silence; presentation mode. | `test_quota.py` 17/17, `bench_voice_to_voice.py` |
-| Works on Wi-Fi, 4G hotspot, separate networks | Server address and access code set in the app; address shown at startup and on the dashboard; firewall script; Tailscale for separate networks; access code on every endpoint. | `network.py`, `setup_firewall.ps1` |
+| Mobile app | React Native 0.88 + Expo SDK 58, TypeScript | one code base and the same React as the dashboard; TalkBack accessibility; Expo EAS builds an APK without Android Studio; type check before each build |
+| Live video | WebRTC (react-native-webrtc on the phone, aiortc on the laptop) | real-time video (HLS adds seconds of segment delay); LAN-only connection in about 0.1 s; the laptop receives frames even with no dashboard open and relays them to viewers |
+| Backend | Python 3.13 + FastAPI + uvicorn | the image-processing and AI libraries are in Python; one asynchronous process for video, questions and dashboard |
+| Image processing | Pillow (Laplacian variance, edges, brightness, dHash, gamma, unsharp mask); OpenCV YuNet for faces | cheap enough for 2 samples/s per phone on a laptop CPU; YuNet runs locally and only detects faces (no recognition) |
+| Database | SQLite (WAL) + FTS5 + 768-d embeddings | every database step of a question < 5 ms p95 with 4 phones, while the AI takes seconds; no server to install (PostgreSQL + pgvector would only help above ~10,000 vectors) |
+| Vision + answers | Gemini 3.5 Flash Lite (first), Groq Whisper + Qwen 3.8 27B (independent backup), other Gemini models, local Qwen3.5 0.8B | the laptop has no CUDA GPU: local models took 18-42 s per answer; Gemini hears the question audio and reads several images in ~2-3.5 s |
+| Voices | Gemini TTS "Fola", Azure Speech "Rami" (ar-LB), Piper (offline) | natural Lebanese voice first; Azure starts fast; Piper when offline |
+| Dashboard | React 19 + Vite | fast to build; real backend data only |
+
+## Repository structure
+
+| Path | Content |
+|---|---|
+| `backend/` | FastAPI server: `main.py`, `stream_service.py` (WebRTC), `memory_service.py` (frame selection, memory, warnings), `privacy.py`, `assistant_service.py`, `vision.py`, `quota.py`, `groq_vision.py`, `local_ai.py`, `speech_gate.py`, `speech_jobs.py`, `tts_*.py`, `hazards.py`, tests (`test_*.py`) and benchmarks (`bench_*.py`) |
+| `mobile/` | Android app (React Native / Expo): `App.tsx`, `Components/`, `Services/`, logic tests in `tests/` |
+| `dashboard/` | Web dashboard (React / Vite): `src/views/` |
+| `docs/images/` | Diagrams used in this README |
+| `local-relay/` | Earlier Node.js WebRTC relay (replaced by the backend stream; kept for history) |
+| `start_all.ps1`, `offline_test.ps1` | Start everything and verify the running build; real offline test |
+
+Not in the repository: API keys (`backend/.env`), runtime data (`backend/storage/`: memory database, frames, logs), APK files, the
+local AI models (`C:\Multimedia Labs\local-ai`).
+
+## Installation
+
+Prerequisites: Windows 10/11, Python 3.13, Node.js (built with Node 24), Git, an Android phone, free API keys for Google Gemini,
+Groq and Azure Speech. Optional offline AI: llama.cpp + Qwen3.5-0.8B (GGUF + mmproj) and a Python environment with Piper and
+faster-whisper (see [backend/RUNNING.md](backend/RUNNING.md)).
+
+```powershell
+git clone https://github.com/mhmdali625/world-voice-ai.git
+cd world-voice-ai
+
+cd backend
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+copy .env.example .env          # add your keys to backend\.env (never commit it)
+cd ..\dashboard ; npm install
+cd ..\mobile ; npm install      # only to run the app from source or build the APK
+cd ..
+```
+
+Configuration (`backend/.env`, names only; see [backend/.env.example](backend/.env.example)):
+
+| Variable | Purpose |
+|---|---|
+| `GEMINI_API_KEY` | Gemini vision, analysis, embeddings, Fola voice |
+| `GROQ_API_KEY` | Groq Whisper + Qwen (second provider) |
+| `AZURE_SPEECH_KEY`, `AZURE_SPEECH_REGION` | Rami voice |
+| `WV_TTS_PROVIDERS` | voice order, e.g. `gemini,azure,piper` |
+| `WV_ACCESS_TOKEN` (optional) | access code required on every endpoint except `/health` |
+| `WV_PRESENTATION_MODE` (optional) | `1` keeps a larger quota reserve for questions |
+
+`mobile/.env` (development builds only): `EXPO_PUBLIC_BACKEND_URL=http://<laptop IP>:8000`.
+
+Android app: install the release APK with `adb install -r <apk>` or build it with Expo EAS:
+`cd mobile; npx eas-cli build -p android --profile preview` (free plan, produces an APK).
+
+First time, as Administrator: `powershell -ExecutionPolicy Bypass -File backend\setup_firewall.ps1` (lets the phone reach the
+backend on Wi-Fi networks that Windows treats as "Public").
 
 ## Running
 
-Details, configuration and the acceptance checklist are in [backend/RUNNING.md](backend/RUNNING.md).
-
 ```powershell
-# 1. backend (keys in backend/.env, see backend/RUNNING.md)
-cd backend
-.venv\Scripts\python -m uvicorn main:app --host 0.0.0.0 --port 8000
-
-# 2. dashboard
-cd dashboard
-npm run dev                   # http://localhost:5173
-
-# 3. phone app (development build)
-cd mobile
-npx expo start --dev-client   # mobile/.env: EXPO_PUBLIC_BACKEND_URL=http://<laptop IP>:8000
+powershell -ExecutionPolicy Bypass -File start_all.ps1          # must end with "OK" and print the phone address
+powershell -ExecutionPolicy Bypass -File start_all.ps1 -Stop    # stop everything
 ```
 
-On the phone, tap **Live Assistant**, then **Start Streaming**, then **Ask a Question**. Speak,
-tap again, and the answer is spoken.
+`start_all.ps1` stops old processes, starts the local AI (if installed, ports 8091/8092), the backend (port 8000) and the
+dashboard (`http://127.0.0.1:5173`, laptop only), then checks that the build running on the phone-facing address equals the code
+on disk. Manual start: `cd backend; .venv\Scripts\python -m uvicorn main:app --host 0.0.0.0 --port 8000` and
+`cd dashboard; npm run dev`.
 
-## Test results (laptop, 2026-11-27)
+## Connecting the phone
 
-All tests use real servers and real API calls unless noted. The phone is
-simulated by an aiortc client streaming a scripted walk (EXIT sign → door
-"ROOM 12" → wall → CAFE sign). For the multi-phone test, each phone walks
-past its own door and sign.
+1. The phone and the laptop must be **Wi-Fi clients of the same router** that allows device-to-device traffic.
+2. In the app: **Settings -> Server address** = the address printed by `start_all.ps1` (`:8000` is added), access code if set.
+3. **Test** must show *Connected* and the backend build.
 
-| Suite | Result | What it covers |
+Not supported: the laptop on the hotspot of the phone that runs the app (HTTP works, the video never connects); routers with
+client isolation. A hotspot from a second device or Tailscale are documented but not verified with the final build.
+
+## Tests and benchmarks
+
+```powershell
+cd backend
+.venv\Scripts\python test_privacy.py        # an offline suite (most suites need no API keys)
+.venv\Scripts\python bench_memory_db.py     # database benchmark
+cd ..\mobile
+node tests\voiceActivity.harness.cjs        # one of 9 logic suites in mobile\tests
+npx tsc --noEmit
+```
+
+Suites run with `--live` use real cloud quota. Final results: 30/30 backend suites, 9/9 mobile suites (306/306 checks),
+TypeScript clean ([FINAL_DELIVERY_REPORT.md](FINAL_DELIVERY_REPORT.md)).
+
+## Usage
+
+Open **Live Assistant**: the camera starts and the app listens (hands-free). Ask, then wait for the answer; 1.2 s of silence ends
+the question. Examples: "What is in front of me?" - "Read this page." - "Read me the page about <topic> again." - "What was
+written on the sign I just passed?" - "Qu'est-ce qu'il y a devant moi ?" - "شو في قدامي؟". Other controls: Ask a Question, Repeat
+Answer, Stop Speaking (never stops a warning), Stop camera and microphone. **Photo mode** answers about a single photo.
+
+## Multimedia database and search
+
+![Database schema](docs/images/database_schema.png)
+
+- **Storage:** each kept frame is a JPEG file (quality 80, <= 1024 px); SQLite stores its metadata: time, phone, selection metrics,
+  faces blurred, caption, OCR text, objects, obstacles, text languages, embedding. Table `qa` stores every question and answer with
+  the frames used.
+- **Search:** by time (index on phone + time), by keyword (FTS5), by meaning (cosine similarity of `gemini-embedding-001` vectors;
+  a French question finds an English sign).
+- **Book pages:** complete readings are stored as their own records and read back exactly. Ask for a page by its content (pages are
+  listed newest first, so "the first page" can be misread).
+
+![Frame selection](docs/images/frame_selection.png)
+
+## Privacy and data retention
+
+- No face recognition: faces are only detected (YuNet) and pixelated + blurred **before** a frame is stored; if faces cannot be
+  checked, the frame is not stored.
+- Everything is deleted after **30 minutes** (row, JPEG and index together), with a 600-frame cap per phone; *Clear Memory* on the
+  dashboard deletes on demand; recordings are deleted on the phone after use.
+- Question audio, the current frame, up to two memory frames and text are sent to cloud AI providers (Gemini, Groq) and the answer
+  text to the voice service. Free tiers may use data: **test only with people who agree**.
+- Access code on shared networks; the backend is never exposed to the internet.
+
+## Online and offline
+
+| Mode | What works | Limits |
 |---|---|---|
-| `test_stream.py` | 11/11 | Publish over HTTP, ~15 fps received, 2 samples/s for memory, viewer forwarding, republish, stop detection |
-| `test_memory.py --live` | 22/22 | Frame selection, enhancement, database, retention, analysis retry, OCR in 3 languages, search by time, keyword and meaning |
-| `test_assistant_flow.py` | 15/15 | Stream → memory → 8 questions: now, past, "where is", never seen; English, Lebanese, formal Arabic, French, mixed |
-| `test_multi_device.py` | 20/20 | 3 phones streaming and asking at the same time: isolation of video, memory, answers and history; reconnect; 4-phone limit |
-| `test_dashboard_sync.py` | 13/13 | Every dashboard request from the browser origin, CORS, Clear Memory |
-| `test_dashboard_browser.py` | 9/9 | The dashboard rendered in headless Microsoft Edge: live WebRTC video, timeline, Q&A, statistics |
-| `test_privacy.py --live` | 27/27 | Face detection (incl. a person turned away, a portrait on the wall), anonymisation, signs unchanged, fail-safe, legacy frames, Photo Mode blur and retention, end to end with OCR |
-| `bench_memory_db.py` | 13/13 | Database latency, CPU, RAM, storage, integrity, isolation, retention, search scaling |
-| `bench_past_questions.py` | 10/10 | Spoken past questions repeated 5× (Lebanese, English) |
-| `run_validation.py --live` | 38/38 | Speech pipeline, recognition, quotas, network failures |
-| `test_live_voice_chain.py` | 22/23 | Natural voices; misses the strict "first sound ≤ 2 s on every answer" target (max 2.52 s, median 1.09 s) |
-| `test_azure_pronunciation.py` | 5/5 | Rami's Lebanese loanwords: similarity 0.89 → 0.95 |
-| `mobile/tests/speechPlayer.harness.cjs` | 7/7 | Phone audio player scenarios |
-| TypeScript (mobile, dashboard), Android bundle export, dashboard build | pass | |
+| Online (normal) | everything | free-tier quotas: Gemini 500 requests per model per day (reset 10:00 Lebanon time); Fola ~10 answers/day |
+| Gemini unavailable | Groq answers (5/5 correct in tests, first word median 9.0 s); Groq checks obstacles | Groq alone can miss obstacles Gemini finds |
+| Offline (no internet, same LAN) | local faster-whisper + Qwen3.5 0.8B + Piper; Windows OCR in Photo mode | slow (~15-18 s answers), weak in Arabic; verified 29 Nov (4/4) with an earlier build |
 
-**Speed** (the user stops speaking → first sound of the answer; 6 consecutive
-spoken questions in English, Lebanese Arabic and French):
+## Measured performance
 
-| Gemini conditions | Answer ready (median / max) | First sound (median / max) | Within 5 s |
-|---|---|---|---|
-| Normal (morning, Rami voice) | 2.82 / 3.56 s | **4.11** / 5.94 s | 5/6 |
-| Degraded (afternoon; Gemini returned 503 "high demand") | 5.17 / 8.24 s | 6.95 / 9.34 s | 2/6 |
+| Measure | Result |
+|---|---|
+| End of question -> first spoken word, laptop benchmark (27 Nov, normal Gemini) | median **4.1 s** (n = 6) |
+| Same, on the phone during the recorded demos (1-2 Dec) | median **9.7 s**, range 8.0-13.7 s (n = 21) |
+| Database step of a question | < 5 ms (p95, 4 phones) |
+| Frame selection (1-2 Dec) | 3,286 frames seen -> 269 kept |
+| Answer accuracy (live tests) | 8/8, 6/6, 6/6 (3 phones), 10/10 repeated past questions; language benchmark 12/12 |
+| Caution, Start camera -> warning heard | 10.2 s (final acceptance); 7.1-10.2 s in 6 trials on 1-2 Dec; also 21.8 s, 55.9 s and 2 missed attempts |
 
-The only variable part is Gemini's response time (2.1–3.5 s normally,
-2.5–8.1 s under load). Everything else is fixed: database < 5 ms, memory
-selection < 10 ms, speech start 1.1–1.5 s with Rami and about 2 s with Fola.
-
-**Search quality:** "where is the way out of the building" → EXIT sign (top hit,
-cosine 0.64). French "chambre numéro douze" → "ROOM 12". "Last 90 s" → only the
-newest sign. Each phone's search returns only its own frames.
-
-**Answer accuracy:** 8/8 (assistant flow), 6/6 (spoken, latency test), 6/6
-(three phones asking at once), 10/10 (repeated past questions). Before the
-answer-schema fix, Lebanese past questions were correct 2/5 times.
-
-**User feedback:** to be collected during the phone tests and the live demo.
-
-Full measurements and history: [backend/BENCHMARK_REPORT.md](backend/BENCHMARK_REPORT.md).
-Database: [backend/DATABASE.md](backend/DATABASE.md).
+Details and every status: the Final Test Report in the submission package and [FINAL_DELIVERY_REPORT.md](FINAL_DELIVERY_REPORT.md).
 
 ## Known limitations
 
-- **Gemini free tier:** 15 vision requests per minute, shared by background analysis and questions. Response time varies (2–8 s per answer measured today) and the service sometimes answers 503 "high demand". This decides whether the 3–5 s target is met.
-- **Fola (Gemini TTS):** 10 answers per day per model. After that, answers are spoken by Rami (Azure), which starts faster. A live answer waits at most 2.5 s for Fola before switching.
-- **Rami's first sound** is above 2 s in about 1 answer out of 8 (strict target; median 1.1 s).
-- Short French phrases inside an Arabic sentence are sometimes missed by speech recognition.
-- Face detection (YuNet) can miss faces that are very small (under ~10 px), seen from behind, or heavily occluded; those are not recognisable either. Measured: a person turned away in near profile is found; out-of-focus crowd faces of ~8 px are not.
-- At most 4 phones stream at once (each stream is decoded on the laptop: about 17 % of one CPU core per phone).
-- Not yet tested on the real phone: streaming and asking from Android, and the spoken hazard warnings. The laptop tests use simulated phones. The manual checklist is in [backend/RUNNING.md](backend/RUNNING.md).
+- Warnings can be late or missed: a detection is discarded if the phone moves (strict "still in view" check); frames captured
+  before the camera started are still checked; the same obstacle is not repeated within 45 s, even after a camera restart; dark
+  scenes use a stricter check; an obstacle behind a nearer one may not be listed by the AI.
+- Obstacle checks pause while a question is processed; in noisy rooms hands-free may send side conversations.
+- "The first page" may return the newest page; time estimates can be off ("about a minute" for ~2.4 minutes).
+- Speed depends on free cloud tiers; phone answers took 8-14 s in our recorded tests.
+- Same-router networks only; at most 4 phones; face blurring is slower on a busy CPU.
+- No tests with blind or low-vision users; no independent user feedback collected; search quality evaluated qualitatively.
 
-## Team responsibilities
+## Team
 
-| Member | Responsibilities |
+| Member | Presentation topics (2 Dec 2026) |
 |---|---|
-| _(name)_ | _(fill in)_ |
-| Adam Shames | _(fill in)_ |
+| Mohammad Ali Atriss | introduction, workflow, mobile app and accessibility, React Native / TypeScript / Expo / WebRTC, multimedia database, privacy and retention, dashboard, live demonstration |
+| Adam Shames | backend architecture, Python / FastAPI, image processing and frame selection, OCR, AI assistant and retrieval, speech, models / fallback / quotas, Caution warnings, benchmark results |
 
-## Repository
+Development contributions are listed separately in the team responsibilities document of the submission package. All commits
+were made from one account, the dashboard's WebRTC receiver is recorded as Adam's work, and parts of the code were written with
+an AI coding assistant ([CLAUDE_CHANGES.md](CLAUDE_CHANGES.md)). *Individual development ownership: to be confirmed by the team.*
 
-| Folder | Content |
-|---|---|
-| `backend/` | FastAPI server: streaming, memory, assistant, speech, tests |
-| `mobile/` | Android app (React Native / Expo) |
-| `dashboard/` | Web dashboard (React / Vite) |
-| `local-relay/` | Earlier Node.js WebRTC relay (replaced by the backend stream) |
+## Course requirements
 
-Technical documents: [backend/DATABASE.md](backend/DATABASE.md) (schema, storage,
-benchmark), [backend/RUNNING.md](backend/RUNNING.md) (setup, configuration, acceptance
-checklist), [backend/BENCHMARK_REPORT.md](backend/BENCHMARK_REPORT.md) (all measurements).
+| Requirement (course PDF) | Implementation | Status |
+|---|---|---|
+| Stream the phone camera live (WebRTC, RTSP or HLS) | WebRTC phone -> laptop, relayed to the dashboard | verified |
+| Listen to the question, speak the answer | hands-free detection, voice check, natural voices | verified |
+| Keep only useful frames: sharp, new, informative | Laplacian variance, edges, brightness, dHash novelty | verified |
+| OCR and objects in each frame | Gemini analysis (Arabic, French, English text) | verified |
+| Store with text, objects, time; find by time or meaning | SQLite + FTS5 + embeddings | verified |
+| Speech to text; most relevant frames; VLM answer only from the camera | Gemini hears audio, current view + memory | verified |
+| "I'm not sure"; at least two languages | evidence rating; EN, FR, AR, Lebanese | verified |
+| Dashboard: live status, frame timeline, Q&A, live stream | React/Vite tabs | verified |
+| No face recognition; delete old frames; consent | blur before storage; 30-minute deletion | verified |
+| Bonus: warnings without being asked | Caution warnings | partial (late or missed cases) |
+| Bonus: improve blurry or dark images | gamma + autocontrast, unsharp mask | verified |
+| Deliverables: code + README, presentation, test results, demo, team responsibilities | this repository and the submission package | user feedback not collected |
+
+## Future improvements
+
+- Caution (proposed, not implemented): skip frames captured before the camera start; reset the 45-s repeat rule on camera start;
+  re-check the live view at once after a movement rejection; let obstacle checks run during questions.
+- Label stored pages in reading order; a higher hands-free threshold in loud rooms.
+- Tests with blind and low-vision users; collected feedback; a quantitative search evaluation.
+- Shared database and more servers for more phones.
+
+## More documentation
+
+[backend/ARCHITECTURE.md](backend/ARCHITECTURE.md) · [backend/DATABASE.md](backend/DATABASE.md) ·
+[backend/RUNNING.md](backend/RUNNING.md) · [backend/BENCHMARK_REPORT.md](backend/BENCHMARK_REPORT.md) ·
+[FINAL_DELIVERY_REPORT.md](FINAL_DELIVERY_REPORT.md) · [PRESENTATION.md](PRESENTATION.md)
